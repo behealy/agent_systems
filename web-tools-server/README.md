@@ -1,0 +1,93 @@
+# web-tools-server
+
+Centralized web search + web fetch as an MCP server for your home LAN/tailnet.
+Holds provider API keys in one place, shares one result cache across all agents,
+and tracks per-client usage so you can see who is burning quota.
+
+```
+[pi agents] --MCP /mcp--> [web-tools-server] --> Tavily > Brave > SearXNG > DuckDuckGo
+             --GET /stats------------------------> per-client usage counters
+```
+
+## Run it (Docker)
+
+`docker-compose.yml` reads provider defaults from the environment:
+
+```bash
+cd web-tools-server
+export TAVILY_API_KEY=...      # optional; server default key
+export BRAVE_API_KEY=...       # optional; server default key
+export SEARXNG_BASE_URL=...    # optional; enables the searxng backend
+docker compose up -d
+curl -s http://localhost:8123/healthz   # {"ok":true}
+```
+
+Config (env vars):
+
+| Var | Default | Meaning |
+|---|---|---|
+| `PORT` | `8123` | HTTP/MCP port |
+| `DATA_DIR` | `/data` (compose: `./data`) | SQLite files location (volume) |
+| `TAVILY_API_KEY` / `BRAVE_API_KEY` | unset | Server default provider keys |
+| `SEARXNG_BASE_URL` | unset | Enables SearXNG backend |
+| `SEARCH_TTL_MS` / `FETCH_TTL_MS` | `604800000` (7d) | Freshness TTL. **Entries are never deleted** - TTL only decides whether a fresh upstream call is attempted; expired entries remain available as stale fallback |
+
+Endpoints: `POST /mcp` (MCP streamable HTTP, stateless), `GET /stats`, `GET /healthz`.
+
+Security model: trusted LAN/tailnet only - no auth. Client ids are
+self-declared and used for accounting, never as identities. The server never
+echoes API key values in tool results, errors, logs, or `/stats` (labels like
+`hailey/tavily` only).
+
+## Connect an agent (pi)
+
+Delegation lives in the `web-tools` extension of the `mypi` package (now in
+this monorepo at `mypi/extensions/web-tools`). Enable it in
+`~/.pi/agent/settings.json` (or project `.pi/settings.json`):
+
+```json
+{
+  "webSearch": {
+    "delegate": {
+      "url": "http://<home-server>.ts.net:8123",
+      "clientId": "hailey",
+      "tavilyApiKey": "...",
+      "timeoutMs": 20000
+    }
+  }
+}
+```
+
+- `url` — base URL or full `/mcp` URL (trailing `/mcp` is appended if absent).
+  Quick test without touching settings: `export WEBTOOLS_MCP_URL=http://host:8123`
+- `clientId` — name used in `/stats` (default `"default"`).
+- `tavilyApiKey` / `braveApiKey` — **optional** per-client provider keys.
+  Sent as `x-tavily-api-key` / `x-brave-api-key` connection headers; they never
+  enter model context, tool args, or results. Omit them to use the server's
+  default keys.
+- Delegation is fail-open: if the server is unreachable or the remote call
+  errors, the call runs on the agent's local backends + local cache unchanged.
+  Results served remotely say so (`servedBy: "web-tools-server"`).
+
+## Reading usage stats
+
+```bash
+curl -s http://<home-server>:8123/stats | python3 -m json.tool
+```
+
+Per client and tool: `calls`, `hits` (fresh cache hits), `misses`,
+`staleServed`, `errors`, `keyLabels` (which keys that client used), `lastSeen`.
+When a client's `calls` grow heavy and its `hits` are low, that client is a
+good candidate for getting its own provider keys (add `tavilyApiKey` to its
+`delegate` config).
+
+## Development
+
+```bash
+npm install
+npm test          # 32 vitest tests (unit + mocked-HTTP + HTTP surface)
+npm run build
+DATA_DIR=./data npm run dev
+```
+
+Design and requirements live in `../openspec/changes/add-webtools-mcp/`.

@@ -1,0 +1,135 @@
+import type { SearchResult } from "./types.js";
+
+export type FetchImpl = typeof fetch;
+
+/** Signal that a backend should be skipped (unconfigured, error, or rate limited). */
+export class BackendUnavailable extends Error {
+  constructor(
+    readonly backend: string,
+    readonly reason: "unconfigured" | "error" | "rate-limited" | "empty",
+  ) {
+    super(`${backend}: ${reason}`);
+  }
+}
+
+function clean(s: string): string {
+  return s
+    .replace(/<[^>]*>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function jsonOrThrow(res: Response, backend: string): Promise<Record<string, unknown>> {
+  if (res.status === 429) throw new BackendUnavailable(backend, "rate-limited");
+  if (!res.ok) throw new BackendUnavailable(backend, "error");
+  return (await res.json()) as Record<string, unknown>;
+}
+
+export async function tavilySearch(
+  query: string,
+  maxResults: number,
+  apiKey: string,
+  fetchImpl: FetchImpl,
+): Promise<SearchResult[]> {
+  const res = await fetchImpl("https://api.tavily.com/search", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ api_key: apiKey, query, max_results: maxResults }),
+  });
+  const data = await jsonOrThrow(res, "tavily");
+  const results = (data["results"] as Record<string, unknown>[] | undefined) ?? [];
+  return results.slice(0, maxResults).map((r) => ({
+    title: clean(String(r["title"] ?? "")),
+    url: String(r["url"] ?? ""),
+    snippet: clean(String(r["content"] ?? "")),
+  }));
+}
+
+export async function braveSearch(
+  query: string,
+  maxResults: number,
+  apiKey: string,
+  fetchImpl: FetchImpl,
+): Promise<SearchResult[]> {
+  const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`;
+  const res = await fetchImpl(url, { headers: { "X-Subscription-Token": apiKey, Accept: "application/json" } });
+  const data = await jsonOrThrow(res, "brave");
+  const web = data["web"] as Record<string, unknown> | undefined;
+  const results = (web?.["results"] as Record<string, unknown>[] | undefined) ?? [];
+  return results.slice(0, maxResults).map((r) => ({
+    title: clean(String(r["title"] ?? "")),
+    url: String(r["url"] ?? ""),
+    snippet: clean(String(r["description"] ?? "")),
+  }));
+}
+
+export async function searxngSearch(
+  query: string,
+  maxResults: number,
+  baseUrl: string,
+  fetchImpl: FetchImpl,
+): Promise<SearchResult[]> {
+  const url = `${baseUrl.replace(/\/$/, "")}/search?q=${encodeURIComponent(query)}&format=json`;
+  const res = await fetchImpl(url);
+  const data = await jsonOrThrow(res, "searxng");
+  const results = (data["results"] as Record<string, unknown>[] | undefined) ?? [];
+  return results.slice(0, maxResults).map((r) => ({
+    title: clean(String(r["title"] ?? "")),
+    url: String(r["url"] ?? ""),
+    snippet: clean(String(r["content"] ?? "")),
+  }));
+}
+
+interface Parsed {
+  url: string;
+  title: string;
+}
+
+/** Decode DuckDuckGo's redirect wrapper (//duckduckgo.com/l/?uddg=<enc>). */
+function decodeDdgHref(href: string): string {
+  try {
+    const u = new URL(href.startsWith("//") ? `https:${href}` : href);
+    const target = u.searchParams.get("uddg");
+    return target ?? href;
+  } catch {
+    return href;
+  }
+}
+
+export async function duckduckgoSearch(
+  query: string,
+  maxResults: number,
+  fetchImpl: FetchImpl,
+): Promise<SearchResult[]> {
+  const res = await fetchImpl("https://html.duckduckgo.com/html/", {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      // Browser-like UA + referer: DDG serves a 202 JS challenge to default agents.
+      "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36",
+      referer: "https://html.duckduckgo.com/",
+      accept: "text/html",
+    },
+    body: new URLSearchParams({ q: query }).toString(),
+  });
+  if (res.status === 429 || res.status === 202) throw new BackendUnavailable("duckduckgo", "rate-limited");
+  if (!res.ok) throw new BackendUnavailable("duckduckgo", "error");
+  const html = await res.text();
+
+  const links: Parsed[] = [];
+  const linkRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+  for (const m of html.matchAll(linkRe)) {
+    links.push({ url: decodeDdgHref(m[1]!), title: clean(m[2]!) });
+  }
+  const snippets: string[] = [];
+  const snipRe = /<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>/g;
+  for (const m of html.matchAll(snipRe)) snippets.push(clean(m[1]!));
+
+  return links.slice(0, maxResults).map((l, i) => ({ title: l.title, url: l.url, snippet: snippets[i] ?? "" }));
+}

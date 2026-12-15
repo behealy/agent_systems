@@ -1,0 +1,20 @@
+services:
+  web-tools-server:
+    build: .
+    container_name: web-tools-server
+    ports:
+      - "8123:8123"
+    environment:
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      BRAVE_API_KEY: ${BRAVE_API_KEY:-}
+      SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-}
+      SEARCH_TTL_MS: ${SEARCH_TTL_MS:-604800000}
+      FETCH_TTL_MS: ${FETCH_TTL_MS:-604800000}
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8123/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

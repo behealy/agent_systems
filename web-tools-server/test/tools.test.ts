@@ -1,0 +1,251 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { CacheStore } from "../src/cache.js";
+import { StatsStore } from "../src/stats.js";
+import { WebTools } from "../src/tools.js";
+import { cacheKey } from "../src/normalize.js";
+import type { Config } from "../src/config.js";
+import type { ClientContext } from "../src/types.js";
+
+const ctx: ClientContext = { clientId: "tester" };
+const DAY = 86400000;
+
+function makeCfg(overrides: Partial<Config> = {}): Config {
+  return {
+    port: 0,
+    dataDir: "",
+    searchTtlMs: 7 * DAY,
+    fetchTtlMs: 7 * DAY,
+    tavilyApiKey: "tavily-default",
+    braveApiKey: "brave-default",
+    searxngBaseUrl: "http://searxng.local",
+    ...overrides,
+  };
+}
+
+interface Harness {
+  tools: WebTools;
+  cache: CacheStore;
+  stats: StatsStore;
+  calls: Record<string, number>;
+  now: { value: number };
+  cleanup: () => void;
+}
+
+/** routes: url -> (callNo) => Response | throw */
+function harness(routes: Record<string, (n: number) => Response>, cfg?: Config): Harness {
+  const dir = mkdtempSync(path.join(tmpdir(), "wts-test-"));
+  const cache = new CacheStore(path.join(dir, "cache.db"));
+  const stats = new StatsStore(path.join(dir, "stats.db"));
+  const calls: Record<string, number> = {};
+  const now = { value: Date.parse("2026-01-01T00:00:00Z") };
+  const fetchImpl = (async (input: unknown) => {
+    const url = String(input);
+    calls[url] = (calls[url] ?? 0) + 1; // per-full-url count (also used as fallback key)
+    for (const [pattern, fn] of Object.entries(routes)) {
+      if (url.includes(pattern)) {
+        calls[pattern] = (calls[pattern] ?? 0) + 1;
+        const r = fn(calls[pattern]!);
+        if (r instanceof Error) throw r;
+        return r;
+      }
+    }
+    throw new Error(`unrouted: ${url}`);
+  }) as typeof fetch;
+  const tools = new WebTools({ cfg: cfg ?? makeCfg(), cache, stats, fetchImpl, now: () => now.value });
+  return { tools, cache, stats, calls, now, cleanup: () => { cache.close(); stats.close(); rmSync(dir, { recursive: true, force: true }); } };
+}
+
+const html = (ct = "text/html") => new Response("<html><body><p>hello</p></body></html>", { headers: { "content-type": ct } });
+const resultsJson = (n: number, tag: string) =>
+  new Response(JSON.stringify({ results: Array.from({ length: n }, (_, i) => ({ title: `${tag}${i}`, url: `https://${tag}.com/${i}`, content: `s${i}` })) }), { headers: { "content-type": "application/json" } });
+const braveJson = (n: number, tag: string) =>
+  new Response(JSON.stringify({ web: { results: Array.from({ length: n }, (_, i) => ({ title: `${tag}${i}`, url: `https://${tag}.com/${i}`, description: `s${i}` })) } }), { headers: { "content-type": "application/json" } });
+
+describe("search fallback chain (2.2)", () => {
+  it("skips failing Tavily and succeeds on Brave", async () => {
+    const h = harness({
+      "api.tavily.com": () => new Response("{}", { status: 500 }),
+      "api.search.brave.com": () => braveJson(2, "brave"),
+    });
+    const out = await h.tools.search("q", 5, ctx);
+    expect(out.payload?.backend).toBe("brave");
+    expect(h.calls["api.tavily.com"]).toBe(1);
+    h.cleanup();
+  });
+
+  it("rate-limited backend is skipped", async () => {
+    const h = harness({
+      "api.tavily.com": () => new Response("{}", { status: 429 }),
+      "api.search.brave.com": () => braveJson(1, "brave"),
+    });
+    const out = await h.tools.search("q", 5, ctx);
+    expect(out.payload?.backend).toBe("brave");
+    h.cleanup();
+  });
+
+  it("paid backends down fall through to free SearXNG", async () => {
+    const h = harness({
+      "api.tavily.com": () => new Response("{}", { status: 500 }),
+      "api.search.brave.com": () => { throw new Error("network down"); },
+      "searxng.local": () => resultsJson(3, "sx"),
+    });
+    const out = await h.tools.search("q", 5, ctx);
+    expect(out.payload?.backend).toBe("searxng");
+    h.cleanup();
+  });
+
+  it("all backends failing returns a structured error, not empty results", async () => {
+    const h = harness({
+      "api.tavily.com": () => new Response("{}", { status: 500 }),
+      "api.search.brave.com": () => new Response("{}", { status: 500 }),
+      "searxng.local": () => new Response("{}", { status: 500 }),
+      "duckduckgo": () => new Response("{}", { status: 500 }),
+    });
+    const out = await h.tools.search("q", 5, ctx);
+    expect(out.error).toMatch(/all search backends failed/);
+    expect(out.payload).toBeUndefined();
+    h.cleanup();
+  });
+
+  it("unconfigured paid backends are skipped entirely", async () => {
+    const h = harness({ "searxng.local": () => resultsJson(1, "sx") },
+      makeCfg({ tavilyApiKey: undefined, braveApiKey: undefined }));
+    const out = await h.tools.search("q", 5, ctx);
+    expect(out.payload?.backend).toBe("searxng");
+    expect(h.calls["api.tavily.com"]).toBeUndefined();
+    h.cleanup();
+  });
+
+  it("client override key is used and labeled", async () => {
+    let seenAuth = "";
+    const h = harness({
+      "api.tavily.com": () => {
+        seenAuth = "called";
+        return resultsJson(1, "tv");
+      },
+    });
+    const out = await h.tools.search("q", 5, { clientId: "hailey", tavilyApiKey: "HAILEY-KEY" });
+    expect(out.payload?.backend).toBe("tavily");
+    expect(out.payload?.keyLabel).toBe("hailey/tavily");
+    expect(seenAuth).toBe("called");
+    h.cleanup();
+  });
+});
+
+describe("fetch tool (3.1)", () => {
+  it("returns extracted text of an HTML page", async () => {
+    const h = harness({ "example.com": () => html() });
+    const out = await h.tools.fetchPage("https://example.com", 1000, ctx);
+    expect(out.payload?.content).toBe("hello");
+    expect(out.payload?.truncated).toBe(false);
+    h.cleanup();
+  });
+
+  it("non-HTML resource returns a structured error", async () => {
+    const h = harness({ "example.com": () => new Response("PNG", { headers: { "content-type": "image/png" } }) });
+    const out = await h.tools.fetchPage("https://example.com/img.png", 1000, ctx);
+    expect(out.error).toMatch(/unsupported content type/);
+    h.cleanup();
+  });
+
+  it("truncates to maxLength", async () => {
+    const h = harness({ "example.com": () => new Response(`<html><body>${"x".repeat(5000)}</body></html>`, { headers: { "content-type": "text/html" } }) });
+    const out = await h.tools.fetchPage("https://example.com", 100, ctx);
+    expect(out.payload?.content.length).toBe(100);
+    expect(out.payload?.truncated).toBe(true);
+    h.cleanup();
+  });
+});
+
+describe("cache behavior (4.1/4.2/4.4)", () => {
+  it("second identical search is a cache hit with no second upstream call", async () => {
+    const h = harness({ "api.tavily.com": () => resultsJson(1, "tv") });
+    await h.tools.search("q", 5, ctx);
+    const out2 = await h.tools.search("q", 5, ctx);
+    expect(out2.cached).toBe(true);
+    expect(h.calls["api.tavily.com"]).toBe(1);
+    h.cleanup();
+  });
+
+  it("cache hit across different clients (shared cache, key excludes client)", async () => {
+    const h = harness({ "api.tavily.com": () => resultsJson(1, "tv") });
+    await h.tools.search("q", 5, { clientId: "a" });
+    const out2 = await h.tools.search("q", 5, { clientId: "b", tavilyApiKey: "B-KEY" });
+    expect(out2.cached).toBe(true);
+    expect(h.calls["api.tavily.com"]).toBe(1);
+    h.cleanup();
+  });
+
+  it("expired entry + upstream failure serves stale; entry is never deleted", async () => {
+    const h = harness({ "api.tavily.com": () => resultsJson(1, "tv") });
+    await h.tools.search("q2", 5, ctx); // fills cache with fresh entry
+    const key = cacheKey("web_search", { query: "q2", maxResults: 5 });
+    expect(h.cache.get("web_search", key)).toBeDefined();
+    h.now.value += 8 * DAY; // expire it (past 7d TTL)
+    // Upstream now fails for every backend:
+    const failing = new WebTools({
+      cfg: makeCfg(),
+      cache: h.cache,
+      stats: h.stats,
+      fetchImpl: (async () => new Response("{}", { status: 500 })) as typeof fetch,
+      now: () => h.now.value,
+    });
+    const staleOut = await failing.search("q2", 5, ctx);
+    expect(staleOut.stale).toBe(true);
+    expect(staleOut.payload?.query).toBe("q2");
+    // Never deleted: still readable after serving stale.
+    expect(h.cache.get("web_search", key)).toBeDefined();
+    h.cleanup();
+  });
+
+  it("single-flight: concurrent identical misses make exactly one upstream call", async () => {
+    let resolveGate: () => void;
+    const gate = new Promise<void>((r) => (resolveGate = r));
+    const dir = mkdtempSync(path.join(tmpdir(), "wts-sf-"));
+    const cache = new CacheStore(path.join(dir, "cache.db"));
+    const stats = new StatsStore(path.join(dir, "stats.db"));
+    let upstreamCalls = 0;
+    const fetchImpl = (async () => {
+      upstreamCalls++;
+      await gate;
+      return resultsJson(1, "tv");
+    }) as typeof fetch;
+    const tools = new WebTools({ cfg: makeCfg(), cache, stats, fetchImpl });
+    const p1 = tools.search("q", 5, { clientId: "a" });
+    const p2 = tools.search("q", 5, { clientId: "b" });
+    resolveGate!();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(upstreamCalls).toBe(1);
+    expect(r1.payload?.results.length).toBe(1);
+    expect(r2.payload?.results.length).toBe(1);
+    cache.close(); stats.close(); rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("cache persistence across restart (4.3)", () => {
+  it("reopened store serves cached entry with no upstream request", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "wts-restart-"));
+    const cachePath = path.join(dir, "cache.db");
+    const statsPath = path.join(dir, "stats.db");
+    let upstream = 0;
+    const mkTools = () =>
+      new WebTools({
+        cfg: makeCfg(),
+        cache: new CacheStore(cachePath),
+        stats: new StatsStore(statsPath),
+        fetchImpl: (async () => { upstream++; return resultsJson(1, "tv"); }) as typeof fetch,
+      });
+    const t1 = mkTools();
+    await t1.search("q", 5, ctx);
+    t1["deps"].cache.close(); t1["deps"].stats.close();
+    const t2 = mkTools();
+    const out = await t2.search("q", 5, ctx);
+    expect(out.cached).toBe(true);
+    expect(upstream).toBe(1);
+    t2["deps"].cache.close(); t2["deps"].stats.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+});

@@ -1,0 +1,32 @@
+export interface Config {
+  port: number;
+  dataDir: string;
+  /** Search result TTL in ms (default 7 days). Freshness only - never deletion. */
+  searchTtlMs: number;
+  /** Fetch content TTL in ms (default 7 days). */
+  fetchTtlMs: number;
+  /** Default (server-held) provider keys. */
+  tavilyApiKey?: string;
+  braveApiKey?: string;
+  searxngBaseUrl?: string;
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+
+function num(env: Record<string, string | undefined>, name: string, dflt: number): number {
+  const v = env[name];
+  const n = v === undefined ? NaN : Number(v);
+  return Number.isFinite(n) ? n : dflt;
+}
+
+export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
+  return {
+    port: num(env, "PORT", 8123),
+    dataDir: env["DATA_DIR"] ?? "./data",
+    searchTtlMs: num(env, "SEARCH_TTL_MS", 7 * DAY),
+    fetchTtlMs: num(env, "FETCH_TTL_MS", 7 * DAY),
+    tavilyApiKey: env["TAVILY_API_KEY"] || undefined,
+    braveApiKey: env["BRAVE_API_KEY"] || undefined,
+    searxngBaseUrl: env["SEARXNG_BASE_URL"] || undefined,
+  };
+}
