@@ -1,0 +1,25 @@
+# nested repo (being consolidated; has its own git remote until deprecated)
+mypi/
+node_modules/
+data/
+dist/
+
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node / TypeScript
+*.tsbuildinfo
+coverage/
+.next/
+
+# Secrets (root + any subdir)
+.env
+.env.*
+!.env.example

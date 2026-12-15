@@ -1,0 +1,95 @@
+# Spec Delta
+
+## Purpose
+
+A centralized MCP service on the home network that provides web search and web fetch tools with shared provider API keys, a cross-client result cache, backend fallback, and per-client usage accounting.
+
+## ADDED Requirements
+
+### Requirement: MCP web search tool
+The server SHALL expose an MCP `web_search` tool that accepts a query and an optional maximum-results parameter and returns structured search results (title, URL, and snippet for each result).
+
+#### Scenario: Search returns results
+- **WHEN** a client calls `web_search` with a query
+- **THEN** the server returns a list of results each containing title, URL, and snippet
+
+#### Scenario: All backends fail
+- **WHEN** every configured search backend fails for a query and no usable cached entry exists
+- **THEN** the tool returns a structured error indicating search failure rather than an empty result list
+
+### Requirement: MCP web fetch tool
+The server SHALL expose an MCP `web_fetch` tool that retrieves the text content of an HTML page at a given URL and returns it, truncated to a caller-requested maximum length.
+
+#### Scenario: Fetch returns page text
+- **WHEN** a client calls `web_fetch` with the URL of an HTML page
+- **THEN** the server returns the page's extracted text content
+
+#### Scenario: Fetch of non-HTML resource
+- **WHEN** a client calls `web_fetch` for a resource that is not HTML/text
+- **THEN** the server returns a structured error indicating the resource type is unsupported
+
+### Requirement: Server-held provider keys with per-client override
+The server SHALL hold default API keys for paid search backends and SHALL use a client-provided key when the client's connection includes a provider override header (e.g., `x-tavily-api-key`). The server MUST NOT return API key values in any tool result, error, or stats output, and MUST NOT include override header values in cache keys or logs.
+
+#### Scenario: Default key used
+- **WHEN** a client calls a search tool without an override header and the server holds a key for the selected backend
+- **THEN** the server calls that backend with its default key
+
+#### Scenario: Override key used
+- **WHEN** a client's connection includes `x-tavily-api-key` and the Tavily backend is selected
+- **THEN** the server calls Tavily with the client-provided key and attributes the usage to that client
+
+### Requirement: Search backend fallback chain
+The search tool SHALL try configured backends in the order Tavily, Brave, SearXNG, DuckDuckGo, moving to the next backend when the current one is unconfigured, errors, or is rate-limited, and SHALL succeed if any backend returns results.
+
+#### Scenario: Paid backend down falls back to free
+- **WHEN** Tavily and Brave are unavailable for a query
+- **THEN** the server answers the query from SearXNG or DuckDuckGo without surfacing the earlier failures as an error
+
+#### Scenario: Rate-limited backend is skipped
+- **WHEN** a backend responds with a rate-limit error
+- **THEN** the server tries the next backend in the chain for that request
+
+### Requirement: Shared result cache
+The server SHALL cache search and fetch results keyed only by tool and normalized request arguments (never by client identity or headers), with a configurable TTL (default 7 days). When a fresh upstream call fails and an expired cache entry exists, the server SHALL serve the expired entry clearly labeled as stale. The cache MUST persist on disk across restarts, and entries MUST be retained indefinitely (no eviction); TTL governs freshness only, never deletion.
+
+#### Scenario: Second client hits cache
+- **WHEN** client B requests the same URL via `web_fetch` shortly after client A's request completed
+- **THEN** the server returns the cached content without making an upstream request
+
+#### Scenario: Stale fallback on failure
+- **WHEN** a fetch is requested, its cached entry has expired, and the upstream fetch fails
+- **THEN** the server returns the expired cached content with an explicit stale label
+
+#### Scenario: Cache survives restart
+- **WHEN** the server restarts and a previously cached URL is requested within TTL
+- **THEN** the server serves it from cache without an upstream request
+
+#### Scenario: Expired entries are never deleted
+- **WHEN** a cached entry is far past its TTL and the server continues operating
+- **THEN** the entry remains stored and eligible to be served as stale
+
+### Requirement: Single-flight on cache misses
+The server SHALL coalesce concurrent identical uncached requests into one upstream call and deliver the same result to all waiters.
+
+#### Scenario: Concurrent identical misses
+- **WHEN** two clients request the same uncached URL at the same time
+- **THEN** the server makes exactly one upstream fetch and both clients receive its result
+
+### Requirement: Per-client usage accounting and stats endpoint
+The server SHALL attribute each tool call to a client identifier supplied by the client and SHALL expose an HTTP `/stats` endpoint reporting per-client usage counts (tool calls, cache hit/miss) over a recent window. The stats output MUST NOT contain API keys.
+
+#### Scenario: Usage tracked per client
+- **WHEN** client `hailey` performs 10 search calls and client `pi-main` performs 2
+- **THEN** `/stats` reports distinct counts for `hailey` and `pi-main`
+
+#### Scenario: High usage is observable
+- **WHEN** an operator checks `/stats` for a client suspected of heavy usage
+- **THEN** the response shows that client's call volume and cache hit ratio sufficient to decide whether the client should obtain its own provider keys
+
+### Requirement: LAN/tailnet transport without strong auth
+The server SHALL serve MCP over streamable HTTP and SHALL accept connections from any client on the trusted network without requiring authentication; client identifiers are used for accounting only and MUST NOT be treated as authenticated identities.
+
+#### Scenario: Any LAN client connects
+- **WHEN** a previously unseen client on the network connects and calls `web_search`
+- **THEN** the call succeeds using server default keys with usage attributed to the client's self-declared identifier
