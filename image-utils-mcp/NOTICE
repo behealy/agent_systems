@@ -1,0 +1,28 @@
+# Notices and third-party model/code attribution
+
+## Vendored code
+
+`packages/core/src/svg_core/engines_mlx.py` contains logic adapted and
+vendored from:
+
+- `unlimited_svg_mlx.py` — Xylolabs, https://huggingface.co/Xylolabs/Unlimited-SVG-MLX-8bit
+  License: MIT (inherited from baidu/Unlimited-SVG).
+  Adaptations: integrated as the `MlxEngine` class behind this project's
+  engine protocol; artifact fetching, timeouts, and error categories are
+  this project's code; the SAM chunked-attention patch and the float32
+  vision/projector casting are vendored essentially unchanged.
+
+## Base model and quantizations
+
+- Base model: `baidu/Unlimited-SVG` — Baidu ERNIE Multimodal Team,
+  MIT license (https://huggingface.co/baidu/Unlimited-SVG).
+  Citation: Unlimited SVG Works: Trace On — Projection of Visual Worlds
+  into SVG-Anything (2026), https://unlimited-svg.github.io
+- MLX quantizations referenced by the artifact catalog:
+  `Xylolabs/Unlimited-SVG-MLX-{8bit,4bit,bf16}` (MIT).
+- GGUF quantizations documented for remote llama.cpp backends:
+  Xylolabs, markldn, Nairod785, Synchopate community conversions of the
+  MIT base model (check each repo's NOTICE before redistributing).
+
+This project does not redistribute any weights; they are downloaded at
+runtime from Hugging Face by the artifact manager.
