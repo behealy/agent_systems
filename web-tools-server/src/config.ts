@@ -9,6 +9,8 @@ export interface Config {
   fetchTimeoutMs: number;
   /** Max upstream fetch body size in bytes (default 10 MiB). */
   fetchMaxBytes: number;
+  /** Max search snippet length in chars after hygiene (default 500). */
+  searchSnippetMaxChars: number;
   /** Default (server-held) provider keys. */
   tavilyApiKey?: string;
   braveApiKey?: string;
@@ -31,6 +33,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     fetchTtlMs: num(env, "FETCH_TTL_MS", 7 * DAY),
     fetchTimeoutMs: num(env, "FETCH_TIMEOUT_MS", 30_000),
     fetchMaxBytes: num(env, "FETCH_MAX_BYTES", 10 * 1024 * 1024),
+    searchSnippetMaxChars: num(env, "SEARCH_SNIPPET_MAX_CHARS", 500),
 
     tavilyApiKey: env["TAVILY_API_KEY"] || undefined,
     braveApiKey: env["BRAVE_API_KEY"] || undefined,

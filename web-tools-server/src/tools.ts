@@ -69,7 +69,7 @@ export class WebTools {
       for (const call of chain) {
         const rk = resolveKey(call.backend, ctx, this.deps.cfg);
         try {
-          const results = await call.run();
+          const results = sanitizeResults(await call.run(), this.deps.cfg.searchSnippetMaxChars);
           if (results.length === 0) throw new BackendUnavailable(call.backend, "empty");
           keyLabel = rk?.label;
           const payload: SearchPayload = { query, backend: call.backend, keyLabel, results };
@@ -198,6 +198,31 @@ export function isReadableMediaType(t: string): boolean {
   if (t === "text/html" || t === "application/xhtml+xml" || t === "text/plain") return true;
   if (t === "text/xml" || t === "application/xml" || t === "application/json") return true;
   return /[+](?:xml|json)$/.test(t);
+}
+
+/**
+ * Central result hygiene applied to whichever backend won, before caching:
+ * drop non-http(s)/unparseable URLs, dedupe by normalized URL (keep first),
+ * collapse snippet whitespace and truncate to maxChars.
+ */
+export function sanitizeResults(results: SearchResult[], maxChars: number): SearchResult[] {
+  const seen = new Set<string>();
+  const out: SearchResult[] = [];
+  for (const r of results) {
+    let norm: string;
+    try {
+      const u = new URL(r.url);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      norm = normalizeUrl(r.url);
+    } catch {
+      continue;
+    }
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const snippet = r.snippet.replace(/\s+/g, " ").trim();
+    out.push({ ...r, snippet: snippet.length > maxChars ? snippet.slice(0, maxChars) : snippet });
+  }
+  return out;
 }
 
 class SizeLimitError extends Error {}

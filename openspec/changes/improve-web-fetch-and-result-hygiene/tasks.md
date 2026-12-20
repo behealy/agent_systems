@@ -17,7 +17,7 @@
 
 ## 4. Search result hygiene
 
-- [ ] 4.1 Add `searchSnippetMaxChars` (default 500, env `SEARCH_SNIPPET_MAX_CHARS`) to config + README, and implement `sanitizeResults(results, maxChars)` (drop non-http(s)/unparseable URLs, dedupe by `normalizeUrl(url)` keeping first, collapse snippet whitespace and truncate to `maxChars`) applied in `WebTools.search` to the winning backend's results before caching, with a per-backend post-sanitize empty check so an all-junk backend result set still falls through to the next backend. Verify: unit tests for drop/dedupe/truncate rules, and a chain test where Tavily returns only URL-less rows and Brave's results are served.
+- [x] 4.1 Add `searchSnippetMaxChars` (default 500, env `SEARCH_SNIPPET_MAX_CHARS`) to config + README, and implement `sanitizeResults(results, maxChars)` (drop non-http(s)/unparseable URLs, dedupe by `normalizeUrl(url)` keeping first, collapse snippet whitespace and truncate to `maxChars`) applied in `WebTools.search` to the winning backend's results before caching, with a per-backend post-sanitize empty check so an all-junk backend result set still falls through to the next backend. Verify: unit tests for drop/dedupe/truncate rules, and a chain test where Tavily returns only URL-less rows and Brave's results are served.
 
 ## 5. Integration check
 

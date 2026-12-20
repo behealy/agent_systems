@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CacheStore } from "../src/cache.js";
 import { StatsStore } from "../src/stats.js";
-import { WebTools, parseMediaType, isReadableMediaType } from "../src/tools.js";
+import { WebTools, parseMediaType, isReadableMediaType, sanitizeResults } from "../src/tools.js";
 import { cacheKey } from "../src/normalize.js";
 import type { Config } from "../src/config.js";
 import type { ClientContext } from "../src/types.js";
@@ -20,6 +20,7 @@ function makeCfg(overrides: Partial<Config> = {}): Config {
     fetchTtlMs: 7 * DAY,
     fetchTimeoutMs: 30000,
     fetchMaxBytes: 10485760,
+    searchSnippetMaxChars: 500,
     tavilyApiKey: "tavily-default",
     braveApiKey: "brave-default",
     searxngBaseUrl: "http://searxng.local",
@@ -255,6 +256,50 @@ describe("content-type guard (2.1)", () => {
     const h = harness({ "example.com": () => new Response("var x=1", { headers: { "content-type": "text/javascript" } }) });
     const out = await h.tools.fetchPage("https://example.com/app.js", 1000, ctx);
     expect(out.error).toMatch(/unsupported content type/);
+    h.cleanup();
+  });
+});
+
+describe("search result hygiene (4.1)", () => {
+  it("sanitizeResults drops bad urls, dedupes by normalized url, collapses and truncates snippets", () => {
+    const long = "x".repeat(600);
+    const rs = sanitizeResults(
+      [
+        { title: "ok", url: "https://a.com/p?utm_source=z", snippet: "a   b\n c" },
+        { title: "dup", url: "https://a.com/p", snippet: "dup" },
+        { title: "bad", url: "not a url", snippet: "s" },
+        { title: "ftp", url: "ftp://a.com/x", snippet: "s" },
+        { title: "long", url: "https://b.com/", snippet: long },
+      ],
+      500,
+    );
+    expect(rs.map((r) => r.title)).toEqual(["ok", "long"]);
+    expect(rs[0]!.snippet).toBe("a b c");
+    expect(rs[1]!.snippet.length).toBe(500);
+  });
+
+  it("backend returning only URL-less rows falls through to the next backend", async () => {
+    const h = harness({
+      "api.tavily.com": () =>
+        new Response(JSON.stringify({ results: [{ title: "junk", content: "no url" }] }), { headers: { "content-type": "application/json" } }),
+      "api.search.brave.com": () => braveJson(1, "br"),
+    });
+    const out = await h.tools.search("q", 5, ctx);
+    expect(out.payload?.backend).toBe("brave");
+    expect(out.payload?.results[0]!.title).toBe("br0");
+    h.cleanup();
+  });
+
+  it("snippets are bounded in a served search result set", async () => {
+    const h = harness({
+      "api.tavily.com": () =>
+        new Response(
+          JSON.stringify({ results: [{ title: "t", url: "https://a.com/1", content: "word ".repeat(200) }] }),
+          { headers: { "content-type": "application/json" } },
+        ),
+    });
+    const out = await h.tools.search("q", 5, ctx);
+    expect((out.payload?.results[0]!.snippet.length ?? 0)).toBeLessThanOrEqual(500);
     h.cleanup();
   });
 });

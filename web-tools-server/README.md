@@ -33,6 +33,7 @@ Config (env vars):
 | `SEARCH_TTL_MS` / `FETCH_TTL_MS` | `604800000` (7d) | Freshness TTL. **Entries are never deleted** - TTL only decides whether a fresh upstream call is attempted; expired entries remain available as stale fallback |
 | `FETCH_TIMEOUT_MS` | `30000` | Upstream fetch timeout; slow pages are aborted and fall back to stale cache if one exists |
 | `FETCH_MAX_BYTES` | `10485760` (10 MiB) | Max upstream fetch body size (checked against `Content-Length` and enforced while streaming) |
+| `SEARCH_SNIPPET_MAX_CHARS` | `500` | Search snippets are whitespace-collapsed and truncated to this length; entries with bad/duplicate URLs are dropped |
 
 Endpoints: `POST /mcp` (MCP streamable HTTP, stateless), `GET /stats`, `GET /healthz`.
 
