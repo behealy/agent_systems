@@ -22,5 +22,5 @@ The search tool SHALL try configured backends in the order Tavily, Brave, SearXN
 - **THEN** titles and snippets contain no `<b>` or other HTML decoration because decorations were disabled in the request
 
 #### Scenario: Brave facet results augment web results
-- **WHEN** Brave returns 5 web results plus discussion and FAQ results for a query with maxResults 10
-- **THEN** the backend's results list the 5 web results first, followed by at most 2 discussion results and at most 2 FAQ results
+- **WHEN** Brave returns web results plus more discussion and FAQ results than fit for a query with maxResults 10
+- **THEN** the backend's results list the web results first, followed by discussion then FAQ entries, with no single facet contributing more than 5 items and the total at most 10

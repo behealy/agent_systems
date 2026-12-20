@@ -77,16 +77,49 @@ export async function braveSearch(
   apiKey: string,
   fetchImpl: FetchImpl,
 ): Promise<SearchResult[]> {
-  const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`;
+  const params = new URLSearchParams({
+    q: query,
+    count: String(maxResults),
+    result_filter: "web,discussions,faq",
+    text_decorations: "false",
+  });
+  const url = `https://api.search.brave.com/res/v1/web/search?${params}`;
   const res = await fetchImpl(url, { headers: { "X-Subscription-Token": apiKey, Accept: "application/json" } });
   const data = await jsonOrThrow(res, "brave");
+  const arr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? (v as Record<string, unknown>[]) : [];
+
   const web = data["web"] as Record<string, unknown> | undefined;
-  const results = (web?.["results"] as Record<string, unknown>[] | undefined) ?? [];
-  return results.slice(0, maxResults).map((r) => ({
+  const webResults = arr(web?.["results"]).slice(0, maxResults).map((r) => ({
     title: clean(String(r["title"] ?? "")),
     url: String(r["url"] ?? ""),
     snippet: clean(String(r["description"] ?? "")),
   }));
+
+  // Facets augment but never displace organic web results; one facet cannot
+  // eat more than half the requested maximum.
+  const facetCap = Math.floor(maxResults / 2);
+
+  const discussions = data["discussions"] as Record<string, unknown> | undefined;
+  const discussionResults = arr(discussions?.["pages"]).slice(0, facetCap).map((p) => ({
+    title: clean(String(p["title"] ?? "")),
+    url: String(p["url"] ?? ""),
+    snippet: clean(String(p["excerpt"] ?? p["description"] ?? "")),
+  }));
+
+  const faq = data["faq"] as Record<string, unknown> | undefined;
+  const mapped = faq?.["mapped"] as Record<string, unknown> | undefined;
+  const faqResults = arr(mapped?.["questions"])
+    .flatMap((q) =>
+      arr(q["top_vote"] ? (q["top_vote"] as Record<string, unknown>)["answers"] : []).map((a) => ({
+        title: clean(String(q["question"] ?? "")),
+        url: String(q["url"] ?? ""),
+        snippet: clean(String(a["text"] ?? a["answer"] ?? "")),
+      })),
+    )
+    .slice(0, facetCap);
+
+  return [...webResults, ...discussionResults, ...faqResults].slice(0, maxResults);
 }
 
 export async function searxngSearch(

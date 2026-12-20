@@ -10,7 +10,7 @@ Prerequisite: the follow-up changes (`improve-web-fetch-and-result-hygiene`, `su
 
 - [ ] 2.1 From two different client machines call `web_search` with the same query; verify in `/stats` that the first is a miss and the second a hit for that client pair, and that `/stats` contains no API key values (only labels).
 - [ ] 2.2 On a pi agent with delegation enabled, stop the server and confirm `web_search`/`web_fetch` still return results via local fail-open (no error surfaced to the model), then restart the server and confirm delegated results match the local result shapes (same fields; `servedBy: "web-tools-server"` on remote results).
-- [ ] 2.3 Exercise final behavior: `web_fetch` an HTML page and confirm Markdown (headings/links/tables) with size metadata; `web_fetch` a PDF URL and confirm extracted text or a named-reason error; `web_search` with paid keys unset for one test client and confirm the chain falls through the keyless free backends cleanly to results.
+- [ ] 2.3 Exercise final behavior: `web_fetch` an HTML page and confirm Markdown (headings/links/tables) with size metadata; `web_fetch` a PDF URL and confirm extracted text or a named-reason error; `web_search` with paid keys unset for one test client and confirm the chain falls through the keyless free backends cleanly to results; `web_search` with Brave forced (key present on this server) on a product/review query and confirm discussion/FAQ entries appear after web results with no HTML tags in snippets.
 
 ## 3. Close the queue
 
