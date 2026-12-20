@@ -5,7 +5,7 @@ Holds provider API keys in one place, shares one result cache across all agents,
 and tracks per-client usage so you can see who is burning quota.
 
 ```
-[pi agents] --MCP /mcp--> [web-tools-server] --> Tavily > Brave > SearXNG > DuckDuckGo
+[pi agents] --MCP /mcp--> [web-tools-server] --> Tavily > Brave > SearXNG > You.com > DuckDuckGo
              --GET /stats------------------------> per-client usage counters
 ```
 

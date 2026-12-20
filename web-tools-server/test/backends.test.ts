@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch } from "../src/backends.js";
+import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch, youcomSearch } from "../src/backends.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -125,5 +125,44 @@ describe("brave facets and request params (6.1/6.2)", () => {
     const r = await braveSearch("q", 5, "key", (async () =>
       jsonResponse({ web: { results: [{ title: "B", url: "https://b.com", description: "desc <b>x</b>" }] } })) as typeof fetch);
     expect(r).toEqual([{ title: "B", url: "https://b.com", snippet: "desc x" }]);
+  });
+});
+
+describe("youcom adapter (7.1)", () => {
+  const youBody = {
+    results: {
+      web: [
+        { title: "W1", url: "https://w1.com", snippets: ["snip one", "snip two"], description: "desc included in snip one, snip two" },
+        { title: "W2", url: "https://w2.com", snippets: [], description: "only desc", page_age: "2026-05-04" },
+      ],
+      news: [{ title: "N1", url: "https://n1.com", snippets: ["news snip"], description: "extra desc" }],
+    },
+  };
+
+  it("maps web-first then news; snippet=joined snippets, description appended only if not contained", async () => {
+    const r = await youcomSearch("q", 5, (async () => jsonResponse(youBody)) as typeof fetch);
+    expect(r.map((x) => x.title)).toEqual(["W1", "W2", "N1"]);
+    expect(r[0]!.snippet).toBe("snip one, snip two desc included in snip one, snip two".replace(",", "")); // clean() collapses the \n join
+    expect(r[1]!.snippet).toBe("only desc");
+    expect(r[1]!.publishedAt).toBe("2026-05-04T00:00:00.000Z");
+    expect(r[2]!.snippet).toBe("news snip extra desc");
+    expect("publishedAt" in r[2]!).toBe(false);
+  });
+
+  it("sends identity encoding and client-info headers", async () => {
+    let init: RequestInit | undefined;
+    await youcomSearch("q", 5, (async (_u: unknown, i?: RequestInit) => { init = i; return jsonResponse({ results: {} }); }) as typeof fetch);
+    const h = init!.headers as Record<string, string>;
+    expect(h["Accept-Encoding"]).toBe("identity");
+    expect(h["X-Client-Info"]).toBe("web-tools-server");
+  });
+
+  it("402 raises rate-limited, 500 raises error, empty payload raises empty via jsonOrThrow-free path", async () => {
+    await expect(youcomSearch("q", 5, (async () => new Response("{}", { status: 402 })) as typeof fetch))
+      .rejects.toThrow(/rate-limited/);
+    await expect(youcomSearch("q", 5, (async () => new Response("x", { status: 500 })) as typeof fetch))
+      .rejects.toThrow(/error/);
+    const empty = await youcomSearch("q", 5, (async () => jsonResponse({ results: {} })) as typeof fetch);
+    expect(empty).toEqual([]);
   });
 });

@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CacheStore } from "../src/cache.js";
 import { StatsStore } from "../src/stats.js";
-import { WebTools, parseMediaType, isReadableMediaType, sanitizeResults } from "../src/tools.js";
+import { WebTools, buildChain, parseMediaType, isReadableMediaType, sanitizeResults } from "../src/tools.js";
 import { cacheKey } from "../src/normalize.js";
 import type { Config } from "../src/config.js";
 import type { ClientContext } from "../src/types.js";
@@ -391,5 +391,15 @@ describe("cache persistence across restart (4.3)", () => {
     expect(upstream).toBe(1);
     t2["deps"].cache.close(); t2["deps"].stats.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("chain wiring with youcom (7.2)", () => {
+  const noFetch = (async () => { throw new Error("not called"); }) as typeof fetch;
+  it("full order tavily>brave>searxng>youcom>duckduckgo; youcom+ddg present with no keys", () => {
+    const full = buildChain("q", 5, ctx, makeCfg(), noFetch);
+    expect(full.map((b) => b.backend)).toEqual(["tavily", "brave", "searxng", "youcom", "duckduckgo"]);
+    const bare = buildChain("q", 5, { clientId: "x" }, makeCfg({ tavilyApiKey: undefined, braveApiKey: undefined, searxngBaseUrl: undefined }), noFetch);
+    expect(bare.map((b) => b.backend)).toEqual(["youcom", "duckduckgo"]);
   });
 });

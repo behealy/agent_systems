@@ -2,7 +2,7 @@ import type { Config } from "./config.js";
 import type { CacheStore } from "./cache.js";
 import type { StatsStore } from "./stats.js";
 import { resolveKey } from "./keys.js";
-import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch, type FetchImpl } from "./backends.js";
+import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch, youcomSearch, type FetchImpl } from "./backends.js";
 import { cacheKey, normalizeUrl } from "./normalize.js";
 import { htmlToMarkdown } from "./markdown.js";
 import type { ClientContext, FetchOutcome, FetchPayload, ProviderName, SearchOutcome, SearchPayload, SearchResult } from "./types.js";
@@ -12,7 +12,7 @@ export interface BackendCall {
   run: () => Promise<SearchResult[]>;
 }
 
-/** Ordered fallback chain: Tavily -> Brave -> SearXNG -> DuckDuckGo. */
+/** Ordered fallback chain: Tavily -> Brave -> SearXNG -> You.com -> DuckDuckGo. */
 export function buildChain(query: string, maxResults: number, ctx: ClientContext, cfg: Config, fetchImpl: FetchImpl): BackendCall[] {
   const chain: BackendCall[] = [];
   const tavily = resolveKey("tavily", ctx, cfg);
@@ -20,6 +20,7 @@ export function buildChain(query: string, maxResults: number, ctx: ClientContext
   const brave = resolveKey("brave", ctx, cfg);
   if (brave) chain.push({ backend: "brave", run: () => braveSearch(query, maxResults, brave.key, fetchImpl) });
   if (cfg.searxngBaseUrl) chain.push({ backend: "searxng", run: () => searxngSearch(query, maxResults, cfg.searxngBaseUrl!, fetchImpl) });
+  chain.push({ backend: "youcom", run: () => youcomSearch(query, maxResults, fetchImpl) });
   chain.push({ backend: "duckduckgo", run: () => duckduckgoSearch(query, maxResults, fetchImpl) });
   return chain;
 }

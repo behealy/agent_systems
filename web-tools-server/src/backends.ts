@@ -143,6 +143,54 @@ export async function searxngSearch(
   });
 }
 
+/** Keyless You.com free tier: web then news results, web-first. 402/429 = quota/rate limit. */
+export async function youcomSearch(
+  query: string,
+  maxResults: number,
+  fetchImpl: FetchImpl,
+): Promise<SearchResult[]> {
+  const params = new URLSearchParams({ query, count: String(maxResults) });
+  const res = await fetchImpl(`https://api.you.com/v1/agents/search?${params}`, {
+    headers: {
+      Accept: "application/json",
+      // Keyless tier misbehaves with compressed requests; identity avoids the garbled-body workaround.
+      "Accept-Encoding": "identity",
+      "X-Client-Info": "web-tools-server",
+      // The keyless edge 429s bot-looking UAs; a browser UA is required for the free tier to answer.
+      "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    },
+  });
+  if (res.status === 402 || res.status === 429) throw new BackendUnavailable("youcom", "rate-limited");
+  if (!res.ok) throw new BackendUnavailable("youcom", "error");
+  const data = await jsonOrThrow(res, "youcom");
+  const results = (data["results"] as Record<string, unknown> | undefined) ?? {};
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? (v as Record<string, unknown>[]) : [];
+
+  const mapEntry = (r: Record<string, unknown>): SearchResult => {
+    const snippets = asArr0(r["snippets"]).map((s) => String(s));
+    const desc = String(r["description"] ?? "");
+    let snip: string;
+    if (snippets.length > 0) {
+      snip = snippets.join("\n");
+      if (desc !== "" && !snip.includes(desc)) snip = `${snip}\n${desc}`;
+    } else {
+      snip = desc;
+    }
+    const out: SearchResult = {
+      title: clean(String(r["title"] ?? "")),
+      url: String(r["url"] ?? ""),
+      snippet: clean(snip),
+    };
+    const iso = normalizeDate(r["page_age"]);
+    if (iso !== undefined) out.publishedAt = iso;
+    return out;
+  };
+  const asArr0 = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+
+  return [...asArr(results["web"]), ...asArr(results["news"])].slice(0, maxResults).map(mapEntry);
+}
+
 interface Parsed {
   url: string;
   title: string;

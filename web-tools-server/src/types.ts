@@ -6,7 +6,7 @@ export interface SearchResult {
   publishedAt?: string;
 }
 
-export type ProviderName = "tavily" | "brave" | "searxng" | "duckduckgo";
+export type ProviderName = "tavily" | "brave" | "searxng" | "youcom" | "duckduckgo";
 
 export interface SearchPayload {
   query: string;
