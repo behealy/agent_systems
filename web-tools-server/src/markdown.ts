@@ -1,7 +1,7 @@
 import TurndownService from "turndown";
 import { parse, type HTMLElement } from "node-html-parser";
 
-/** Structural/junk elements removed before conversion (AnythingLLM parity). */
+/** Page scaffolding (menus, banners, embeds...) that is never document content. */
 const JUNK_SELECTORS = [
   "script", "style", "noscript", "nav", "footer", "header", "aside",
   "iframe", "svg", "[role=navigation]", "[role=banner]", "[role=contentinfo]",
@@ -21,7 +21,7 @@ const absUrl = (u: string, base: string): string => {
   try { return new URL(u, base).href; } catch { return u; }
 };
 
-/** Escape pipes the way GFM expects: a pipe with an even run of backslashes before it. */
+/** Escape "|" as "\|" so a pipe inside cell text can't split the row. */
 function escapePipes(text: string): string {
   return text.replace(/(?<!\\)((?:\\{2})*)\|/g, "$1\\|");
 }
@@ -30,7 +30,7 @@ const collapse = (s: string): string => s.replace(/\s+/g, " ").trim();
 
 interface TableCell { text: string; across: number; down: number }
 
-/** Pull every tr's cells out as {text, colspan, rowspan}, spans clamped to the grid budget. */
+/** Every table row: its cells with text plus colspan/rowspan, spans clamped to the grid limits. */
 function rowCells(table: HTMLElement): TableCell[][] {
   const rows = Array.from(table.querySelectorAll("tr"));
   const out: TableCell[][] = [];
@@ -49,30 +49,20 @@ function rowCells(table: HTMLElement): TableCell[][] {
 }
 
 /**
- * Serialize an already-parsed <table> DOM node as a GitHub-flavored Markdown
- * pipe table. HTML parsing is NOT done here (node-html-parser + Turndown's
- * own parser handle that); this is only the table -> Markdown serialization,
- * needed because Turndown ships no table rule and its default flattening
- * destroys cell/column structure.
+ * Render an <table> element as a Markdown pipe table.
  *
- * The three non-obvious jobs this does:
- * 1. Rectangularize: HTML tables are jagged (colspan/rowspan), GFM tables
- *    must be a strict grid. Spans are rendered by repeating the cell text
- *    into every grid slot they cover - a lossy but readable choice, since
- *    Markdown cannot express merged cells.
- * 2. Satisfy GFM syntax: a header row + `| --- |` separator are mandatory,
- *    so a headerless table gets a synthetic empty header rather than
- *    dropping its data.
- * 3. Escape pipes per GFM's rule (a pipe preceded by an even run of
- *    backslashes) so a cell containing "|" cannot split the row.
+ * Turndown (our HTML->Markdown converter) has no table support, so this
+ * function handles tables itself. It solves three problems:
+ * - Markdown tables are strict grids, but HTML tables have colspan/rowspan.
+ *   A spanned cell's text is copied into every grid slot it covers
+ *   (Markdown cannot express merged cells, so repetition is the closest).
+ * - A Markdown table must have a header row; a table with no header gets an
+ *   empty one instead of losing its data.
+ * - A "|" inside cell text would split the row, so it is escaped to "\|".
  *
- * Hostile-markup budget: spans are clamped to MAX_COLUMNS/MAX_ROWS so a
- * crafted rowspan="999999" cannot inflate the grid (and output size)
- * quadratically. Throws are caught by the caller's rule (renders "") and
- * ultimately by fetchPage's htmlToText fallback; never fatal.
- *
- * Accepted losses vs. a browser: nested cell markup collapses to text,
- * tfoot renders in document order, merged cells repeat their text.
+ * MAX_COLUMNS/MAX_ROWS cap the output size against hostile HTML like
+ * rowspan="999999". On any error the caller gets "" - a missing table is
+ * preferred over a failed fetch.
  */
 export function tableToGfm(table: HTMLElement): string {
   const rows = rowCells(table);
@@ -80,7 +70,8 @@ export function tableToGfm(table: HTMLElement): string {
   const firstTr = table.querySelector("tr");
   const hasHead = !!table.querySelector("thead tr") || (!!firstTr && firstTr.querySelector("th") !== null);
 
-  // Grid fill: pending rowspans occupy columns in following rows.
+  // Fill rowspan cells from previous rows first, then place this row's own
+  // cells into the first free columns of the grid.
   type Line = (string | null)[];
   const grid: Line[] = [];
   const pending: { untilRow: number; col: number; text: string }[] = [];
@@ -121,7 +112,11 @@ export function tableToGfm(table: HTMLElement): string {
   return lines.join("\n");
 }
 
-/** Convert HTML to Markdown: pre-clean junk, absolutize URLs, drop badges, then Turndown + GFM tables. */
+/** Convert HTML to Markdown for model consumption.
+ * Steps: remove scaffolding/hidden elements, make link/image URLs absolute,
+ * drop badge images, then run Turndown (headings/lists/code as Markdown,
+ * tables via tableToGfm). Finally drop tracking links with absurdly long URLs
+ * (text kept) and collapse excess blank lines. */
 export function htmlToMarkdown(html: string, baseUrl?: string): string {
   const root = parse(html, { blockTextElements: { script: false, style: false, noscript: false } });
 
@@ -153,8 +148,8 @@ export function htmlToMarkdown(html: string, baseUrl?: string): string {
     bulletListMarker: "-",
   });
   td.addRule("gfmTable", {
-    // Claims the whole <table> subtree; turndown's flattened children
-    // (_content) are discarded because tableToGfm re-walks the DOM itself.
+    // Take tables over from Turndown entirely: tableToGfm reads the DOM node,
+    // Turndown's flattened cell text (content) is not used.
     filter: (node) => node.nodeName === "TABLE",
     replacement: (_content, node) => {
       try {
