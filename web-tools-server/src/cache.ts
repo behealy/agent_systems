@@ -23,10 +23,25 @@ export interface DerivedRow {
   derivedFrom: string | null;
 }
 
+/** Filters shared by both purge tiers; all conditions AND together. */
+export interface PurgeFilter {
+  olderThanTs?: number;
+  largerThanBytes?: number;
+  limit?: number;
+}
+
+export interface TierStats {
+  rows: number;
+  bytes: number;
+  oldestTs: number | null;
+  newestTs: number | null;
+}
+
 /**
  * Two-tier disk-backed result cache with INDEFINITE retention:
- * rows are never evicted. TTL governs freshness only, never deletion,
- * so expired entries remain eligible for stale-serving.
+ * nothing is ever deleted automatically. TTL governs freshness only, never
+ * deletion, so expired entries remain eligible for stale-serving. Removal
+ * happens only through the operator CLI (src/cache-cli.ts).
  *
  * Tier 1 (documents): raw HTML as fetched. Tier 2 (cache): derived,
  * request-shaped payloads (e.g. a specific maxLength) that can be
@@ -43,6 +58,10 @@ export class CacheStore {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new Database(dbPath);
     this.db.pragma("journal_mode = WAL");
+    // The maintenance CLI opens this same file while the server is writing;
+    // without a busy timeout concurrent access fails with SQLITE_BUSY instead
+    // of waiting out the (short) other transaction.
+    this.db.pragma("busy_timeout = 5000");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS cache (
         tool TEXT NOT NULL,
@@ -88,9 +107,8 @@ export class CacheStore {
   }
 
   /**
-   * Only write path for derived rows. There is deliberately no
-   * delete/evict method; removal happens only via the operator CLI
-   * (add-cache-admin-purge).
+   * Only server-side write path for derived rows. The server never deletes;
+   * removal lives on the operator CLI (deleteDocuments/deleteDerived).
    */
   set(tool: string, key: string, payload: string, now: number = Date.now(), derivedFrom: string | null = null): void {
     this.stmtSet.run(tool, key, payload, now, derivedFrom);
@@ -111,6 +129,53 @@ export class CacheStore {
 
   static isFresh(entry: CacheEntry, ttlMs: number, now: number = Date.now()): boolean {
     return now - entry.insertTs <= ttlMs;
+  }
+
+  // --- Operator maintenance surface (add-cache-admin-purge) -----------------
+  // The only deletion paths in the codebase, reached exclusively from the
+  // CLI process. The server itself never deletes: automatic eviction is
+  // forbidden by spec, so disk reclamation stays a deliberate human action.
+
+  stats(): { documents: TierStats; derived: TierStats } {
+    const t = (table: string, col: string, tsCol: string): TierStats => {
+      const r = this.db
+        .prepare(`SELECT COUNT(*) AS rows, COALESCE(SUM(LENGTH(${col})),0) AS bytes, MIN(${tsCol}) AS oldest, MAX(${tsCol}) AS newest FROM ${table}`)
+        .get() as { rows: number; bytes: number; oldest: number | null; newest: number | null };
+      return { rows: r.rows, bytes: r.bytes, oldestTs: r.oldest, newestTs: r.newest };
+    };
+    return { documents: t("documents", "raw", "fetched_ts"), derived: t("cache", "payload", "insert_ts") };
+  }
+
+  /** Deletes raw document rows matching filter; returns what was (or would be) removed. */
+  deleteDocuments(filter: PurgeFilter, dryRun = false): { count: number; bytes: number } {
+    return this.deleteFiltered("documents", "raw", "fetched_ts", filter, dryRun);
+  }
+
+  /**
+   * Deletes derived rows matching filter. Purging derived never strands an
+   * agent: matching raw documents still exist and re-derive on next request.
+   */
+  deleteDerived(filter: PurgeFilter, dryRun = false): { count: number; bytes: number } {
+    return this.deleteFiltered("cache", "payload", "insert_ts", filter, dryRun);
+  }
+
+  private deleteFiltered(table: string, col: string, tsCol: string, f: PurgeFilter, dryRun: boolean): { count: number; bytes: number } {
+    const where: string[] = [];
+    const args: number[] = [];
+    if (f.olderThanTs !== undefined) { where.push(`${tsCol} < ?`); args.push(f.olderThanTs); }
+    if (f.largerThanBytes !== undefined) { where.push(`LENGTH(${col}) > ?`); args.push(f.largerThanBytes); }
+    const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    // Oldest first so --limit trims the least useful data when the operator
+    // wants a partial purge rather than guessing which rows vanish.
+    const matched = this.db
+      .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(${col})),0) AS b FROM (SELECT ${col} FROM ${table} ${w} ${f.limit !== undefined ? "LIMIT ?" : ""})`)
+      .get(...(f.limit !== undefined ? [...args, f.limit] : args)) as { n: number; b: number };
+    if (!dryRun && matched.n > 0) {
+      this.db
+        .prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} ${w} ORDER BY ${tsCol} ASC ${f.limit !== undefined ? "LIMIT ?" : ""})`)
+        .run(...(f.limit !== undefined ? [...args, f.limit] : args));
+    }
+    return { count: matched.n, bytes: matched.b };
   }
 
   close(): void {

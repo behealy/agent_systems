@@ -84,7 +84,22 @@ never seen succeed even while upstream is down.
 PDFs are cached as extracted text only; their raw bytes are never stored.
 
 Retention is unbounded: nothing is ever deleted automatically, TTL only marks
-entries stale for fallback. Disk is reclaimed by operator action only.
+entries stale for fallback. Disk is reclaimed by operator action only:
+
+```bash
+# run inside the container (no HTTP admin surface on purpose - the server
+# listens unauthenticated on the LAN; the CLI requires container shell access)
+docker exec -it <container> sh -c 'cd /app && npm run cache -- stats'
+docker exec -it <container> sh -c 'cd /app && npm run cache -- purge raw --older-than 60 --dry-run'
+docker exec -it <container> sh -c 'cd /app && npm run cache -- purge raw --older-than 60'
+```
+
+`purge raw` frees the most disk and never breaks serving: derived rows stay and
+keep answering cached shapes; only brand-new shapes of purged URLs re-download.
+`purge derived` (e.g. after deploying a converter improvement) frees little but
+is safe: the next request re-derives from stored raw with no network. Both
+tiers accept `--older-than <days>`, `--larger-than <bytes>`, `--limit <n>`
+(oldest first), `--all`, and `--dry-run`; an unfiltered purge is refused.
 
 ## Reading usage stats
 
