@@ -75,6 +75,14 @@ this monorepo at `mypi/extensions/web-tools`). Enable it in
 
 ## Result cache
 
+`web_fetch` accepts `forceRefresh: true` for agents that know a page changed:
+instead of waiting out the TTL, the server revalidates the stored document
+with its saved `ETag`/`Last-Modified`. A `304` refreshes stored timestamps and
+serves the cache with no body transfer; a `200` replaces the stored raw
+document and re-derives every cached shape of that URL. A stricter origin
+`Cache-Control: max-age` than `FETCH_TTL_MS` shortens freshness for affected
+rows (it can never extend it). Ordinary requests never revalidate.
+
 Results are cached in SQLite under `DATA_DIR/cache.db` in two tiers:
 converted outputs keyed by request shape (`url` + `maxLength`), and the raw
 body of every successfully fetched readable document (HTML, plain text, XML,

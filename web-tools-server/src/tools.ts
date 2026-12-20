@@ -1,5 +1,5 @@
 import type { Config } from "./config.js";
-import type { CacheStore, DocumentRow } from "./cache.js";
+import type { CacheEntry, CacheStore, DocumentRow } from "./cache.js";
 import type { StatsStore } from "./stats.js";
 import { resolveKey } from "./keys.js";
 import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch, youcomSearch, type FetchImpl } from "./backends.js";
@@ -60,7 +60,7 @@ export class WebTools {
   async search(query: string, maxResults: number, ctx: ClientContext): Promise<SearchOutcome> {
     const key = cacheKey("web_search", { query, maxResults });
     const entry = this.deps.cache.get("web_search", key);
-    if (entry && CacheFresh(entry.insertTs, this.deps.cfg.searchTtlMs, this.now())) {
+    if (entry && CacheFresh(entry, this.deps.cfg.searchTtlMs, this.now())) {
       this.deps.stats.record(ctx.clientId, "web_search", "hit", undefined, this.now());
       return { payload: JSON.parse(entry.payload) as SearchPayload, cached: true, stale: false, servedBy: "cache" };
     }
@@ -108,11 +108,11 @@ export class WebTools {
     return outcome;
   }
 
-  async fetchPage(rawUrl: string, maxLength: number, ctx: ClientContext): Promise<FetchOutcome> {
+  async fetchPage(rawUrl: string, maxLength: number, ctx: ClientContext, forceRefresh = false): Promise<FetchOutcome> {
     const url = normalizeUrl(rawUrl);
     const key = cacheKey("web_fetch", { url, maxLength });
     const entry = this.deps.cache.get("web_fetch", key);
-    if (entry && CacheFresh(entry.insertTs, this.deps.cfg.fetchTtlMs, this.now())) {
+    if (entry && CacheFresh(entry, this.deps.cfg.fetchTtlMs, this.now()) && !forceRefresh) {
       this.deps.stats.record(ctx.clientId, "web_fetch", "hit", undefined, this.now());
       return { payload: withSizeMeta(JSON.parse(entry.payload) as FetchPayload), cached: true, stale: false, servedBy: "cache" };
     }
@@ -123,11 +123,11 @@ export class WebTools {
     // Note this fires even when the stored raw is old: freshness is a
     // per-shape concern, and retention is unbounded by design.
     const doc = this.deps.cache.getDocument(url);
-    if (doc && !entry) {
+    if (!forceRefresh && doc && !entry) {
       const derived = await this.flights.do(key, async (): Promise<FetchOutcome> => {
         try {
           const payload = await deriveFromDocument(doc, maxLength, url);
-          this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now(), url);
+          this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now(), url, { freshMs: doc.observedMaxAgeMs, maxLength });
           return { payload, cached: true, stale: false, servedBy: "cache" };
         } catch {
           // Stored raw failed to convert at all (shouldn't happen - the same
@@ -151,11 +151,42 @@ export class WebTools {
       const timeout = AbortSignal.timeout(this.deps.cfg.fetchTimeoutMs);
       timeout.addEventListener("abort", () => ctrl.abort(new Error("timeout")));
       try {
+        // Agent-directed revalidation: with a stored document AND at least one
+        // validator we can ask the origin "changed since?" and often get a
+        // bodyless 304. Without validators (PDFs, legacy rows) forceRefresh
+        // degrades to the spec'd unconditional refetch - a plain GET below.
+        const canRevalidate = forceRefresh && doc && (doc.etag || doc.lastModified);
+        const headers: Record<string, string> = { "user-agent": "Mozilla/5.0 (compatible; web-tools-server/0.1)" };
+        if (canRevalidate) {
+          if (doc!.etag) headers["if-none-match"] = doc!.etag;
+          if (doc!.lastModified) headers["if-modified-since"] = doc!.lastModified;
+        }
         const res = await this.fetchImpl(url, {
-          headers: { "user-agent": "Mozilla/5.0 (compatible; web-tools-server/0.1)" },
+          headers,
           redirect: "follow",
           signal: ctrl.signal,
         });
+        // 304 must be handled BEFORE the ok check: fetch() treats it as !ok.
+        if (canRevalidate && res.status === 304) {
+          const freshMs = effectiveFreshMs(res.headers.get("cache-control"), this.deps.cfg.fetchTtlMs);
+          this.deps.cache.touchDocumentOn304(
+            url,
+            { etag: res.headers.get("etag"), lastModified: res.headers.get("last-modified") },
+            freshMs,
+            this.now(),
+          );
+          // The stored body is proven current: every shape of it is fresh too,
+          // no re-conversion needed (Markdown conversion is deterministic).
+          this.deps.cache.bumpDerivedFor(url, this.now(), freshMs);
+          const e = this.deps.cache.get("web_fetch", key);
+          if (e) {
+            return { payload: withSizeMeta(JSON.parse(e.payload) as FetchPayload), cached: true, stale: false, servedBy: "cache" };
+          }
+          const fresh = this.deps.cache.getDocument(url)!;
+          const payload = await deriveFromDocument(fresh, maxLength, url);
+          this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now(), url, { freshMs, maxLength });
+          return { payload, cached: true, stale: false, servedBy: "cache" };
+        }
         if (!res.ok) throw new Error(`upstream status ${res.status}`);
         // Routing is decided from headers (+ URL extension when the type is
         // missing/generic) BEFORE reading the body - no point downloading a
@@ -215,7 +246,15 @@ export class WebTools {
           // and never re-derivable into new shapes anyway).
           const storeRaw = isReadableMediaType(ctype);
           if (storeRaw) {
-            this.deps.cache.setDocument(url, { raw: html, mediaType: ctype, finalUrl: res.url || url, fetchedTs: this.now() }, this.now());
+            this.deps.cache.setDocument(url, {
+              raw: html,
+              mediaType: ctype,
+              finalUrl: res.url || url,
+              fetchedTs: this.now(),
+              etag: res.headers.get("etag"),
+              lastModified: res.headers.get("last-modified"),
+              observedMaxAgeMs: effectiveFreshMs(res.headers.get("cache-control"), this.deps.cfg.fetchTtlMs),
+            }, this.now());
             derivedFrom = url;
           }
           try {
@@ -233,6 +272,7 @@ export class WebTools {
         const totalLength = content.length;
         const truncated = totalLength > maxLength;
         if (truncated) content = content.slice(0, maxLength);
+        const freshMs = effectiveFreshMs(res.headers.get("cache-control"), this.deps.cfg.fetchTtlMs);
         const payload: FetchPayload = {
           url, finalUrl: res.url || url, content, truncated,
           contentLength: content.length,
@@ -240,7 +280,25 @@ export class WebTools {
           ...(truncated ? { totalLength } : {}),
           ...(mediaType ? { mediaType } : {}),
         };
-        this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now(), derivedFrom);
+        this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now(), derivedFrom, { freshMs, maxLength });
+        // A force-refresh that replaced an existing document must leave NO
+        // stale shape behind: the other cached shapes of this URL (other
+        // max_lengths) are re-derived from the new body, offline, so a
+        // subsequent normal request for them cannot observe old content.
+        if (forceRefresh && doc && derivedFrom) {
+          try {
+            for (const shape of this.deps.cache.listDerivedShapes(url)) {
+              if (shape === maxLength) continue;
+              const newDoc = this.deps.cache.getDocument(url)!;
+              const p = await deriveFromDocument(newDoc, shape, url);
+              this.deps.cache.set("web_fetch", cacheKey("web_fetch", { url, maxLength: shape }), JSON.stringify(p), this.now(), url, { freshMs, maxLength: shape });
+            }
+          } catch {
+            // The requested shape is already correct; a sweep failure must not
+            // convert a successful refresh into an error or stale serve. The
+            // un-swept shapes stay functional (old content until refetch).
+          }
+        }
         return { payload, cached: false, stale: false, servedBy: "upstream" };
       } catch {
         return { error: `fetch failed for ${url}`, cached: false, stale: false, servedBy: "upstream" };
@@ -258,16 +316,59 @@ export class WebTools {
         this.deps.stats.record(ctx.clientId, "web_fetch", "stale", undefined, this.now());
         return { payload: withSizeMeta(JSON.parse(entry.payload) as FetchPayload), cached: true, stale: true, servedBy: "cache" };
       }
+      // Requested shape was never cached, but the raw document is: serve a
+      // re-derivation labeled stale (stored body, provenance old) instead of
+      // failing - the spec prefers any honest content over an outage error.
+      if (!entry && !nonRetryable) {
+        const d = this.deps.cache.getDocument(url);
+        if (d) {
+          const payload = await deriveFromDocument(d, maxLength, url);
+          // Timestamped with the ORIGINAL fetch time so a later request does
+          // not treat this row as fresh and skip upstream forever.
+          this.deps.cache.set("web_fetch", key, JSON.stringify(payload), d.fetchedTs, url, { freshMs: d.observedMaxAgeMs, maxLength });
+          this.deps.stats.record(ctx.clientId, "web_fetch", "stale", undefined, this.now());
+          return { payload, cached: true, stale: true, servedBy: "cache" };
+        }
+      }
       this.deps.stats.record(ctx.clientId, "web_fetch", "error", undefined, this.now());
       return outcome;
     }
-    this.deps.stats.record(ctx.clientId, "web_fetch", "miss", undefined, this.now());
+    // A flight may finish cache-served even after an upstream round trip
+    // (the 304 revalidation fast path): no bytes were downloaded, so count
+    // it as a hit; the network request itself stays visible in call counts.
+    this.deps.stats.record(ctx.clientId, "web_fetch", outcome.cached ? "hit" : "miss", undefined, this.now());
     return outcome;
   }
 }
 
-function CacheFresh(insertTs: number, ttlMs: number, now: number): boolean {
-  return now - insertTs <= ttlMs;
+function CacheFresh(entry: CacheEntry, defaultTtlMs: number, now: number): boolean {
+  return now - entry.insertTs <= (entry.freshMs ?? defaultTtlMs);
+}
+
+/**
+ * Parse `Cache-Control: max-age=N` (N seconds). Returns ms, or null when the
+ * header is absent/unparseable/no max-age. Only max-age is honored: other
+ * directives (must-revalidate, s-maxage, ...) matter for shared-CDN semantics
+ * we deliberately do not implement.
+ */
+export function parseCacheControlMaxAge(header: string | null): number | null {
+  if (!header) return null;
+  const m = /(?:^|[,;])\s*max-age\s*=\s*(\d+)/i.exec(header);
+  if (!m) return null;
+  const sec = Number(m[1]);
+  return Number.isSafeInteger(sec) ? sec * 1000 : null;
+}
+
+/**
+ * Freshness window for one observed response: an origin max-age may SHORTEN
+ * the configured TTL but never extend it - the operator's TTL is the ceiling,
+ * otherwise one hostile or misconfigured origin could make cached content
+ * permanently fresh.
+ */
+export function effectiveFreshMs(header: string | null, defaultTtlMs: number): number | null {
+  const maxAge = parseCacheControlMaxAge(header);
+  if (maxAge === null) return null;
+  return Math.min(maxAge, defaultTtlMs);
 }
 
 /** Rough token estimate for size metadata: 1 token ~ 4 chars (labeled as an estimate, not exact). */
