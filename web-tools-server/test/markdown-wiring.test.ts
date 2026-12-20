@@ -7,7 +7,10 @@ import { StatsStore } from "../src/stats.js";
 import type { Config } from "../src/config.js";
 import type { ClientContext } from "../src/types.js";
 
-// Mock the markdown module BEFORE importing WebTools so the tools layer picks it up.
+// Forces htmlToMarkdown to THROW so fetchPage's plain-text fallback path
+// (the only defense against converters choking on malformed HTML) can be
+// exercised - no realistic fixture reliably makes Turndown crash, so the
+// module must be mocked. Mock must be set up BEFORE importing WebTools.
 vi.mock("../src/markdown.js", () => ({
   htmlToMarkdown: vi.fn(() => {
     throw new Error("conversion boom");
@@ -47,6 +50,9 @@ describe("fetch wiring (3.3)", () => {
   });
 
   it("uses htmlToMarkdown for a normal HTML page", async () => {
+    // Checks the WIRING (fetchPage hands html + page URL to the converter and
+    // returns its output verbatim); conversion correctness lives in
+    // markdown.test.ts.
     (htmlToMarkdown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => "## Head\n\n[link text](https://example.com/x)");
     const { t, cleanup } = tools();
     const fetchImpl = (async () =>

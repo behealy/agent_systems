@@ -39,7 +39,10 @@ interface Harness {
   cleanup: () => void;
 }
 
-/** routes: url -> (callNo) => Response | throw */
+/**
+ * Test harness: routes URL-substring -> canned Response so the whole tool
+ * layer (chain, cache, stats, single-flight) is exercised with no network.
+ */
 function harness(routes: Record<string, (n: number) => Response>, cfg?: Config): Harness {
   const dir = mkdtempSync(path.join(tmpdir(), "wts-test-"));
   const cache = new CacheStore(path.join(dir, "cache.db"));
@@ -177,6 +180,8 @@ describe("fetch markdown wiring (3.3)", () => {
 });
 
 describe("fetch bounds (1.2)", () => {
+  // Before these guards existed, fetch had no timeout and no byte cap: one
+  // slow or giant upstream could hang or exhaust memory on the server.
   function storeTools(cfg: Config, fetchImpl: typeof fetch): WebTools {
     const dir = mkdtempSync(path.join(tmpdir(), "wts-bounds-"));
     const cache = new CacheStore(path.join(dir, "cache.db"));
@@ -209,6 +214,8 @@ describe("fetch bounds (1.2)", () => {
   });
 
   it("aborts while streaming past fetchMaxBytes with no Content-Length", async () => {
+    // Deliberately no Content-Length header: proves the cap counts bytes that
+    // actually arrived, since servers can omit or lie about that header.
     let aborted = false;
     const stream = new ReadableStream<Uint8Array>({
       start(c) {
@@ -228,6 +235,8 @@ describe("fetch bounds (1.2)", () => {
 });
 
 describe("content-type guard (2.1)", () => {
+  // The old regex was unanchored, so any type *containing* "text/html"
+  // (e.g. text/html-x) passed, and script types were never refused.
   it("parseMediaType strips parameters and lowercases", () => {
     expect(parseMediaType("Text/HTML; charset=utf-8")).toBe("text/html");
     expect(parseMediaType("")).toBe("");
@@ -263,6 +272,9 @@ describe("content-type guard (2.1)", () => {
 });
 
 describe("search result hygiene (4.1)", () => {
+  // Backends differ wildly: Tavily can dump multi-KB page text into a snippet
+  // and return URL-less rows. These pin the guarantees the tools layer adds
+  // centrally, so no backend can bypass them.
   it("sanitizeResults drops bad urls, dedupes by normalized url, collapses and truncates snippets", () => {
     const long = "x".repeat(600);
     const rs = sanitizeResults(
