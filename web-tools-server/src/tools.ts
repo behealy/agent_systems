@@ -4,6 +4,7 @@ import type { StatsStore } from "./stats.js";
 import { resolveKey } from "./keys.js";
 import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch, type FetchImpl } from "./backends.js";
 import { cacheKey, normalizeUrl } from "./normalize.js";
+import { htmlToMarkdown } from "./markdown.js";
 import type { ClientContext, FetchOutcome, FetchPayload, ProviderName, SearchOutcome, SearchPayload, SearchResult } from "./types.js";
 
 export interface BackendCall {
@@ -68,7 +69,9 @@ export class WebTools {
       for (const call of chain) {
         const rk = resolveKey(call.backend, ctx, this.deps.cfg);
         try {
-          const results = await call.run();
+          const results = sanitizeResults(await call.run(), this.deps.cfg.searchSnippetMaxChars);
+          // Empty-check AFTER sanitizing: a backend that returns only junk
+          // rows (no usable URLs) must fall through like one that errored.
           if (results.length === 0) throw new BackendUnavailable(call.backend, "empty");
           keyLabel = rk?.label;
           const payload: SearchPayload = { query, backend: call.backend, keyLabel, results };
@@ -113,18 +116,48 @@ export class WebTools {
     }
 
     const outcome = await this.flights.do(key, async (): Promise<FetchOutcome> => {
+      // fetch() waits forever by default - a stalled server would hold the
+      // request (and its single-flight slot) open indefinitely, so every call
+      // gets a wall-clock budget. ctrl exists so other reasons (size cap
+      // below) can abort the same in-flight request, not just the timeout.
+      const ctrl = new AbortController();
+      const timeout = AbortSignal.timeout(this.deps.cfg.fetchTimeoutMs);
+      timeout.addEventListener("abort", () => ctrl.abort(new Error("timeout")));
       try {
         const res = await this.fetchImpl(url, {
           headers: { "user-agent": "Mozilla/5.0 (compatible; web-tools-server/0.1)" },
           redirect: "follow",
+          signal: ctrl.signal,
         });
         if (!res.ok) throw new Error(`upstream status ${res.status}`);
-        const ctype = res.headers.get("content-type") ?? "";
-        if (!/text\/html|text\/plain|application\/xml|text\/xml/.test(ctype)) {
+        const ctype = parseMediaType(res.headers.get("content-type") ?? "");
+        if (!isReadableMediaType(ctype)) {
+          // Refuse non-documents on the headers alone - no point downloading
+          // a zip or video just to report it is unsupported.
           return { error: `unsupported content type: ${ctype || "unknown"} (only HTML/text pages are supported)`, cached: false, stale: false, servedBy: "upstream" };
         }
-        const html = await res.text();
-        let content = htmlToText(html);
+        const declaredLen = Number(res.headers.get("content-length") ?? "NaN");
+        if (Number.isFinite(declaredLen) && declaredLen > this.deps.cfg.fetchMaxBytes) {
+          // Fast path: the server volunteered that it is too big. This header
+          // is only a hint - absent or lying values are caught by the
+          // streaming cap below, which is the actual guarantee.
+          return { error: `page exceeds maximum size (${declaredLen} bytes > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
+        }
+        let html: string;
+        try {
+          html = await readBodyCapped(res, this.deps.cfg.fetchMaxBytes, ctrl);
+        } catch (err) {
+          if (err instanceof SizeLimitError) {
+            return { error: `page exceeds maximum size (streamed body > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
+          }
+          throw err;
+        }
+        let content: string;
+        try {
+          content = htmlToMarkdown(html, res.url || url);
+        } catch {
+          content = htmlToText(html); // documented fallback for malformed HTML (design risk 1)
+        }
         const truncated = content.length > maxLength;
         if (truncated) content = content.slice(0, maxLength);
         const payload: FetchPayload = { url, finalUrl: res.url || url, content, truncated };
@@ -132,10 +165,15 @@ export class WebTools {
         return { payload, cached: false, stale: false, servedBy: "upstream" };
       } catch {
         return { error: `fetch failed for ${url}`, cached: false, stale: false, servedBy: "upstream" };
+      } finally {
+        clearTimeout0(timeout);
       }
     });
 
     if (outcome.error) {
+      // "unsupported content type" will fail identically on retry, so stale
+      // fallback is pointless; timeouts/5xx/etc are transient, so an expired
+      // cached copy beats an error.
       const nonRetryable = outcome.error.includes("unsupported content type");
       if (entry && !nonRetryable) {
         this.deps.stats.record(ctx.clientId, "web_fetch", "stale", undefined, this.now());
@@ -151,6 +189,93 @@ export class WebTools {
 
 function CacheFresh(insertTs: number, ttlMs: number, now: number): boolean {
   return now - insertTs <= ttlMs;
+}
+
+/**
+ * AbortSignal.timeout() holds its timer until it fires; without releasing
+ * early every successful fetch would leave a dangling timer for up to the
+ * full timeout. Node >= 20 exposes Symbol.dispose for exactly this cleanup.
+ */
+function clearTimeout0(signal: AbortSignal): void {
+  const s = signal as AbortSignal & { [Symbol.dispose]?: () => void };
+  s[Symbol.dispose]?.();
+}
+
+/** Strip parameters and lowercase: "text/html; charset=utf-8" -> "text/html". */
+export function parseMediaType(contentType: string): string {
+  return (contentType.split(";")[0] ?? "").trim().toLowerCase();
+}
+
+/**
+ * Allowlist of readable document types, anchored to exact media types.
+ * An allowlist (not a denylist) because the previous unanchored regex matched
+ * anything *containing* "text/html" (e.g. "text/html-x" passed), and script
+ * files are text-like enough to look safe to extract but useless as content.
+ */
+export function isReadableMediaType(t: string): boolean {
+  if (/^text\/(?:x-)?(?:java|ecma)script$/.test(t)) return false;
+  if (t === "application/javascript" || t === "application/x-javascript") return false;
+  if (t === "text/html" || t === "application/xhtml+xml" || t === "text/plain") return true;
+  if (t === "text/xml" || t === "application/xml" || t === "application/json") return true;
+  return /[+](?:xml|json)$/.test(t);
+}
+
+/**
+ * Central result hygiene applied to whichever backend won, before caching.
+ * Lives in the tools layer, not per-backend, so every current and future
+ * backend inherits the guarantee and cached payloads stay uniform.
+ * Drops non-http(s)/unparseable URLs, dedupes by *normalized* URL (the same
+ * page with different tracking params must not consume two results), and
+ * bounds snippets - some backends dump whole pages into snippet fields.
+ */
+export function sanitizeResults(results: SearchResult[], maxChars: number): SearchResult[] {
+  const seen = new Set<string>();
+  const out: SearchResult[] = [];
+  for (const r of results) {
+    let norm: string;
+    try {
+      const u = new URL(r.url);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      norm = normalizeUrl(r.url);
+    } catch {
+      continue;
+    }
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const snippet = r.snippet.replace(/\s+/g, " ").trim();
+    out.push({ ...r, snippet: snippet.length > maxChars ? snippet.slice(0, maxChars) : snippet });
+  }
+  return out;
+}
+
+class SizeLimitError extends Error {}
+
+/**
+ * Read the response body as a stream, counting bytes; aborts the transfer and
+ * throws SizeLimitError once the body exceeds maxBytes (Content-Length is not
+ * trusted). Falls back to res.text() when there is no stream body.
+ */
+async function readBodyCapped(res: Response, maxBytes: number, ctrl: AbortController): Promise<string> {
+  if (!res.body) return res.text();
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        ctrl.abort(new Error("size limit"));
+        throw new SizeLimitError();
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export function htmlToText(html: string): string {
