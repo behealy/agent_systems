@@ -2,12 +2,12 @@
 
 ## 1. Fetch bounds (timeout + streamed size cap)
 
-- [ ] 1.1 Add `fetchTimeoutMs` (default 30000, env `FETCH_TIMEOUT_MS`) and `fetchMaxBytes` (default 10485760, env `FETCH_MAX_BYTES`) to `src/config.ts` `loadConfig`, following the existing `num()` pattern, and add both rows to the README env table.
-- [ ] 1.2 In `src/tools.ts` `fetchPage`, pass `signal: AbortSignal.timeout(cfg.fetchTimeoutMs)` to the upstream fetch, reject responses whose `Content-Length` exceeds `cfg.fetchMaxBytes`, and replace `res.text()` with a chunk-counting stream read that aborts and returns the structured error `page exceeds maximum size` when exceeded. Verify: unit tests with a fake `fetchImpl` that (a) never settles but honors abort, (b) reports a large `Content-Length`, (c) streams bytes past the cap without a `Content-Length`; existing stale-fallback test still passes.
+- [x] 1.1 Add `fetchTimeoutMs` (default 30000, env `FETCH_TIMEOUT_MS`) and `fetchMaxBytes` (default 10485760, env `FETCH_MAX_BYTES`) to `src/config.ts` `loadConfig`, following the existing `num()` pattern, and add both rows to the README env table.
+- [x] 1.2 In `src/tools.ts` `fetchPage`, pass `signal: AbortSignal.timeout(cfg.fetchTimeoutMs)` to the upstream fetch, reject responses whose `Content-Length` exceeds `cfg.fetchMaxBytes`, and replace `res.text()` with a chunk-counting stream read that aborts and returns the structured error `page exceeds maximum size` when exceeded. Verify: unit tests with a fake `fetchImpl` that (a) never settles but honors abort, (b) reports a large `Content-Length`, (c) streams bytes past the cap without a `Content-Length`; existing stale-fallback test still passes.
 
 ## 2. Strict content-type guard
 
-- [ ] 2.1 Add a `parseMediaType(contentType)` helper (strip parameters, lowercase) and an anchored readable-type check in the fetch path that accepts `text/html`, `application/xhtml+xml`, `text/plain`, `text/xml`/`application/xml`/`+xml`, `application/json`/`+json`, and refuses JavaScript types (`text/javascript`, `application/javascript`, `application/x-javascript`, `text/ecmascript`, `application/ecmascript`) and everything else. Verify: table-driven unit test covering each accepted/refused type, including the previous false-positive `text/html-x`.
+- [x] 2.1 Add a `parseMediaType(contentType)` helper (strip parameters, lowercase) and an anchored readable-type check in the fetch path that accepts `text/html`, `application/xhtml+xml`, `text/plain`, `text/xml`/`application/xml`/`+xml`, `application/json`/`+json`, and refuses JavaScript types (`text/javascript`, `application/javascript`, `application/x-javascript`, `text/ecmascript`, `application/ecmascript`) and everything else. Verify: table-driven unit test covering each accepted/refused type, including the previous false-positive `text/html-x`.
 
 ## 3. Markdown extraction
 

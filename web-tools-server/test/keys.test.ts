@@ -7,6 +7,8 @@ const base: Config = {
   dataDir: "",
   searchTtlMs: 1,
   fetchTtlMs: 1,
+  fetchTimeoutMs: 30000,
+  fetchMaxBytes: 10485760,
   tavilyApiKey: "SERVER-DEFAULT-KEY",
   braveApiKey: undefined,
   searxngBaseUrl: undefined,

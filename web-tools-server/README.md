@@ -31,6 +31,8 @@ Config (env vars):
 | `TAVILY_API_KEY` / `BRAVE_API_KEY` | unset | Server default provider keys |
 | `SEARXNG_BASE_URL` | unset | Enables SearXNG backend |
 | `SEARCH_TTL_MS` / `FETCH_TTL_MS` | `604800000` (7d) | Freshness TTL. **Entries are never deleted** - TTL only decides whether a fresh upstream call is attempted; expired entries remain available as stale fallback |
+| `FETCH_TIMEOUT_MS` | `30000` | Upstream fetch timeout; slow pages are aborted and fall back to stale cache if one exists |
+| `FETCH_MAX_BYTES` | `10485760` (10 MiB) | Max upstream fetch body size (checked against `Content-Length` and enforced while streaming) |
 
 Endpoints: `POST /mcp` (MCP streamable HTTP, stateless), `GET /stats`, `GET /healthz`.
 

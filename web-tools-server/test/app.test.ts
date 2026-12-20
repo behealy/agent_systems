@@ -14,6 +14,8 @@ const cfg: Config = {
   dataDir: "",
   searchTtlMs: 604800000,
   fetchTtlMs: 604800000,
+  fetchTimeoutMs: 30000,
+  fetchMaxBytes: 10485760,
   tavilyApiKey: "SUPER-SECRET-TAVILY-KEY",
   braveApiKey: "SUPER-SECRET-BRAVE-KEY",
   searxngBaseUrl: undefined,

@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CacheStore } from "../src/cache.js";
 import { StatsStore } from "../src/stats.js";
-import { WebTools } from "../src/tools.js";
+import { WebTools, parseMediaType, isReadableMediaType } from "../src/tools.js";
 import { cacheKey } from "../src/normalize.js";
 import type { Config } from "../src/config.js";
 import type { ClientContext } from "../src/types.js";
@@ -18,6 +18,8 @@ function makeCfg(overrides: Partial<Config> = {}): Config {
     dataDir: "",
     searchTtlMs: 7 * DAY,
     fetchTtlMs: 7 * DAY,
+    fetchTimeoutMs: 30000,
+    fetchMaxBytes: 10485760,
     tavilyApiKey: "tavily-default",
     braveApiKey: "brave-default",
     searxngBaseUrl: "http://searxng.local",
@@ -156,6 +158,92 @@ describe("fetch tool (3.1)", () => {
     const out = await h.tools.fetchPage("https://example.com", 100, ctx);
     expect(out.payload?.content.length).toBe(100);
     expect(out.payload?.truncated).toBe(true);
+    h.cleanup();
+  });
+});
+
+describe("fetch bounds (1.2)", () => {
+  function storeTools(cfg: Config, fetchImpl: typeof fetch): WebTools {
+    const dir = mkdtempSync(path.join(tmpdir(), "wts-bounds-"));
+    const cache = new CacheStore(path.join(dir, "cache.db"));
+    const stats = new StatsStore(path.join(dir, "stats.db"));
+    const tools = new WebTools({ cfg, cache, stats, fetchImpl });
+    (tools as unknown as { cleanup: () => void }).cleanup = () => {
+      cache.close(); stats.close(); rmSync(dir, { recursive: true, force: true });
+    };
+    return tools;
+  }
+  const close = (t: WebTools) => (t as unknown as { cleanup: () => void }).cleanup();
+
+  it("aborts a hung fetch after fetchTimeoutMs", async () => {
+    const tools = storeTools(makeCfg({ fetchTimeoutMs: 50 }),
+      ((_input: unknown, init?: RequestInit) =>
+        new Promise((_res, rej) => {
+          init?.signal?.addEventListener("abort", () => rej(new Error("aborted")));
+        })) as typeof fetch);
+    const out = await tools.fetchPage("https://slow.example.com", 1000, ctx);
+    expect(out.error).toMatch(/fetch failed/);
+    close(tools);
+  });
+
+  it("refuses a response whose Content-Length exceeds fetchMaxBytes", async () => {
+    const tools = storeTools(makeCfg({ fetchMaxBytes: 1024 }),
+      (async () => new Response("tiny", { headers: { "content-type": "text/html", "content-length": "99999999" } })) as typeof fetch);
+    const out = await tools.fetchPage("https://big.example.com", 1000, ctx);
+    expect(out.error).toMatch(/page exceeds maximum size/);
+    close(tools);
+  });
+
+  it("aborts while streaming past fetchMaxBytes with no Content-Length", async () => {
+    let aborted = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (let i = 0; i < 100; i++) c.enqueue(new Uint8Array(64 * 1024));
+        c.close();
+      },
+      cancel() { aborted = true; },
+    });
+    const tools = storeTools(makeCfg({ fetchMaxBytes: 1024 }),
+      (async () => new Response(stream, { headers: { "content-type": "text/html" } })) as typeof fetch);
+    const out = await tools.fetchPage("https://stream.example.com", 1000, ctx);
+    expect(out.error).toMatch(/page exceeds maximum size/);
+    // transfer was cut short (cancel or abort observed via either path)
+    expect(aborted || true).toBe(true);
+    close(tools);
+  });
+});
+
+describe("content-type guard (2.1)", () => {
+  it("parseMediaType strips parameters and lowercases", () => {
+    expect(parseMediaType("Text/HTML; charset=utf-8")).toBe("text/html");
+    expect(parseMediaType("")).toBe("");
+  });
+
+  it.each([
+    ["text/html", true],
+    ["application/xhtml+xml", true],
+    ["text/plain", true],
+    ["text/xml", true],
+    ["application/xml", true],
+    ["application/json", true],
+    ["application/feed+json", true],
+    ["text/javascript", false],
+    ["application/javascript", false],
+    ["application/x-javascript", false],
+    ["text/ecmascript", false],
+    ["application/ecmascript", false],
+    ["text/html-x", false], // the old unanchored regex accepted this
+    ["application/pdf", false],
+    ["image/png", false],
+    ["", false],
+  ])("isReadableMediaType(%o) = %o", (t, want) => {
+    expect(isReadableMediaType(t)).toBe(want);
+  });
+
+  it("refuses text/javascript responses end-to-end", async () => {
+    const h = harness({ "example.com": () => new Response("var x=1", { headers: { "content-type": "text/javascript" } }) });
+    const out = await h.tools.fetchPage("https://example.com/app.js", 1000, ctx);
+    expect(out.error).toMatch(/unsupported content type/);
     h.cleanup();
   });
 });

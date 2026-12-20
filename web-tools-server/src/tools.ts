@@ -113,17 +113,33 @@ export class WebTools {
     }
 
     const outcome = await this.flights.do(key, async (): Promise<FetchOutcome> => {
+      const ctrl = new AbortController();
+      const timeout = AbortSignal.timeout(this.deps.cfg.fetchTimeoutMs);
+      timeout.addEventListener("abort", () => ctrl.abort(new Error("timeout")));
       try {
         const res = await this.fetchImpl(url, {
           headers: { "user-agent": "Mozilla/5.0 (compatible; web-tools-server/0.1)" },
           redirect: "follow",
+          signal: ctrl.signal,
         });
         if (!res.ok) throw new Error(`upstream status ${res.status}`);
-        const ctype = res.headers.get("content-type") ?? "";
-        if (!/text\/html|text\/plain|application\/xml|text\/xml/.test(ctype)) {
+        const ctype = parseMediaType(res.headers.get("content-type") ?? "");
+        if (!isReadableMediaType(ctype)) {
           return { error: `unsupported content type: ${ctype || "unknown"} (only HTML/text pages are supported)`, cached: false, stale: false, servedBy: "upstream" };
         }
-        const html = await res.text();
+        const declaredLen = Number(res.headers.get("content-length") ?? "NaN");
+        if (Number.isFinite(declaredLen) && declaredLen > this.deps.cfg.fetchMaxBytes) {
+          return { error: `page exceeds maximum size (${declaredLen} bytes > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
+        }
+        let html: string;
+        try {
+          html = await readBodyCapped(res, this.deps.cfg.fetchMaxBytes, ctrl);
+        } catch (err) {
+          if (err instanceof SizeLimitError) {
+            return { error: `page exceeds maximum size (streamed body > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
+          }
+          throw err;
+        }
         let content = htmlToText(html);
         const truncated = content.length > maxLength;
         if (truncated) content = content.slice(0, maxLength);
@@ -132,6 +148,8 @@ export class WebTools {
         return { payload, cached: false, stale: false, servedBy: "upstream" };
       } catch {
         return { error: `fetch failed for ${url}`, cached: false, stale: false, servedBy: "upstream" };
+      } finally {
+        clearTimeout0(timeout);
       }
     });
 
@@ -151,6 +169,59 @@ export class WebTools {
 
 function CacheFresh(insertTs: number, ttlMs: number, now: number): boolean {
   return now - insertTs <= ttlMs;
+}
+
+/** Node >= 20 keeps AbortSignal.timeout timers alive; clear when possible. */
+function clearTimeout0(signal: AbortSignal): void {
+  const s = signal as AbortSignal & { [Symbol.dispose]?: () => void };
+  s[Symbol.dispose]?.();
+}
+
+/** Strip parameters and lowercase: "text/html; charset=utf-8" -> "text/html". */
+export function parseMediaType(contentType: string): string {
+  return (contentType.split(";")[0] ?? "").trim().toLowerCase();
+}
+
+/**
+ * Anchored allowlist of readable document types. Explicitly refuses JavaScript
+ * types and anything not anchored (e.g. "text/html-x" is rejected).
+ */
+export function isReadableMediaType(t: string): boolean {
+  if (/^text\/(?:x-)?(?:java|ecma)script$/.test(t)) return false;
+  if (t === "application/javascript" || t === "application/x-javascript") return false;
+  if (t === "text/html" || t === "application/xhtml+xml" || t === "text/plain") return true;
+  if (t === "text/xml" || t === "application/xml" || t === "application/json") return true;
+  return /[+](?:xml|json)$/.test(t);
+}
+
+class SizeLimitError extends Error {}
+
+/**
+ * Read the response body as a stream, counting bytes; aborts the transfer and
+ * throws SizeLimitError once the body exceeds maxBytes (Content-Length is not
+ * trusted). Falls back to res.text() when there is no stream body.
+ */
+async function readBodyCapped(res: Response, maxBytes: number, ctrl: AbortController): Promise<string> {
+  if (!res.body) return res.text();
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        ctrl.abort(new Error("size limit"));
+        throw new SizeLimitError();
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export function htmlToText(html: string): string {

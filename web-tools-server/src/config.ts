@@ -5,6 +5,10 @@ export interface Config {
   searchTtlMs: number;
   /** Fetch content TTL in ms (default 7 days). */
   fetchTtlMs: number;
+  /** Upstream fetch timeout in ms (default 30s). */
+  fetchTimeoutMs: number;
+  /** Max upstream fetch body size in bytes (default 10 MiB). */
+  fetchMaxBytes: number;
   /** Default (server-held) provider keys. */
   tavilyApiKey?: string;
   braveApiKey?: string;
@@ -25,6 +29,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     dataDir: env["DATA_DIR"] ?? "./data",
     searchTtlMs: num(env, "SEARCH_TTL_MS", 7 * DAY),
     fetchTtlMs: num(env, "FETCH_TTL_MS", 7 * DAY),
+    fetchTimeoutMs: num(env, "FETCH_TIMEOUT_MS", 30_000),
+    fetchMaxBytes: num(env, "FETCH_MAX_BYTES", 10 * 1024 * 1024),
+
     tavilyApiKey: env["TAVILY_API_KEY"] || undefined,
     braveApiKey: env["BRAVE_API_KEY"] || undefined,
     searxngBaseUrl: env["SEARXNG_BASE_URL"] || undefined,
