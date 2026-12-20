@@ -162,6 +162,17 @@ describe("fetch tool (3.1)", () => {
   });
 });
 
+describe("fetch markdown wiring (3.3)", () => {
+  it("returns Markdown with ATX headings and resolved links for a fixture page", async () => {
+    const page = `<html><body><h2>Head</h2><p><a href="/x">link text</a></p></body></html>`;
+    const h = harness({ "example.com": () => new Response(page, { headers: { "content-type": "text/html" } }) });
+    const out = await h.tools.fetchPage("https://example.com/page", 1000, ctx);
+    expect(out.payload?.content).toContain("## Head");
+    expect(out.payload?.content).toContain("[link text](https://example.com/x)");
+    h.cleanup();
+  });
+});
+
 describe("fetch bounds (1.2)", () => {
   function storeTools(cfg: Config, fetchImpl: typeof fetch): WebTools {
     const dir = mkdtempSync(path.join(tmpdir(), "wts-bounds-"));

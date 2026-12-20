@@ -4,6 +4,7 @@ import type { StatsStore } from "./stats.js";
 import { resolveKey } from "./keys.js";
 import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch, type FetchImpl } from "./backends.js";
 import { cacheKey, normalizeUrl } from "./normalize.js";
+import { htmlToMarkdown } from "./markdown.js";
 import type { ClientContext, FetchOutcome, FetchPayload, ProviderName, SearchOutcome, SearchPayload, SearchResult } from "./types.js";
 
 export interface BackendCall {
@@ -140,7 +141,12 @@ export class WebTools {
           }
           throw err;
         }
-        let content = htmlToText(html);
+        let content: string;
+        try {
+          content = htmlToMarkdown(html, res.url || url);
+        } catch {
+          content = htmlToText(html); // documented fallback for malformed HTML (design risk 1)
+        }
         const truncated = content.length > maxLength;
         if (truncated) content = content.slice(0, maxLength);
         const payload: FetchPayload = { url, finalUrl: res.url || url, content, truncated };
