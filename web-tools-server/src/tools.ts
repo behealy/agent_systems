@@ -111,7 +111,7 @@ export class WebTools {
     const entry = this.deps.cache.get("web_fetch", key);
     if (entry && CacheFresh(entry.insertTs, this.deps.cfg.fetchTtlMs, this.now())) {
       this.deps.stats.record(ctx.clientId, "web_fetch", "hit", undefined, this.now());
-      return { payload: JSON.parse(entry.payload) as FetchPayload, cached: true, stale: false, servedBy: "cache" };
+      return { payload: withSizeMeta(JSON.parse(entry.payload) as FetchPayload), cached: true, stale: false, servedBy: "cache" };
     }
 
     const outcome = await this.flights.do(key, async (): Promise<FetchOutcome> => {
@@ -148,9 +148,15 @@ export class WebTools {
         } catch {
           content = htmlToText(html); // documented fallback for malformed HTML (design risk 1)
         }
-        const truncated = content.length > maxLength;
+        const totalLength = content.length;
+        const truncated = totalLength > maxLength;
         if (truncated) content = content.slice(0, maxLength);
-        const payload: FetchPayload = { url, finalUrl: res.url || url, content, truncated };
+        const payload: FetchPayload = {
+          url, finalUrl: res.url || url, content, truncated,
+          contentLength: content.length,
+          estTokens: estimateTokens(content),
+          ...(truncated ? { totalLength } : {}),
+        };
         this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now());
         return { payload, cached: false, stale: false, servedBy: "upstream" };
       } catch {
@@ -164,7 +170,7 @@ export class WebTools {
       const nonRetryable = outcome.error.includes("unsupported content type");
       if (entry && !nonRetryable) {
         this.deps.stats.record(ctx.clientId, "web_fetch", "stale", undefined, this.now());
-        return { payload: JSON.parse(entry.payload) as FetchPayload, cached: true, stale: true, servedBy: "cache" };
+        return { payload: withSizeMeta(JSON.parse(entry.payload) as FetchPayload), cached: true, stale: true, servedBy: "cache" };
       }
       this.deps.stats.record(ctx.clientId, "web_fetch", "error", undefined, this.now());
       return outcome;
@@ -176,6 +182,20 @@ export class WebTools {
 
 function CacheFresh(insertTs: number, ttlMs: number, now: number): boolean {
   return now - insertTs <= ttlMs;
+}
+
+/** Rough, clearly-labeled token estimate: 1 token ~ 4 chars. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+/** Fill size metadata on entries served from cache (incl. legacy entries written without it). */
+function withSizeMeta(payload: FetchPayload): FetchPayload {
+  return {
+    ...payload,
+    contentLength: payload.contentLength ?? payload.content.length,
+    estTokens: payload.estTokens ?? estimateTokens(payload.content),
+  };
 }
 
 /** Node >= 20 keeps AbortSignal.timeout timers alive; clear when possible. */

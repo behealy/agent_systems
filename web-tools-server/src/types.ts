@@ -20,6 +20,12 @@ export interface FetchPayload {
   finalUrl: string;
   content: string;
   truncated: boolean;
+  /** Characters of content returned in this response. */
+  contentLength: number;
+  /** Rough token estimate of returned content (chars/4, ceiling). Labeled estimate, not exact. */
+  estTokens: number;
+  /** Characters available before truncation; present only when truncated. */
+  totalLength?: number;
 }
 
 export interface ToolMeta {
