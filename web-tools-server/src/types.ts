@@ -2,9 +2,11 @@ export interface SearchResult {
   title: string;
   url: string;
   snippet: string;
+  /** ISO-8601 publication date supplied by the backend, if any (omitted when absent/unparseable). */
+  publishedAt?: string;
 }
 
-export type ProviderName = "tavily" | "brave" | "searxng" | "duckduckgo";
+export type ProviderName = "tavily" | "brave" | "searxng" | "youcom" | "duckduckgo";
 
 export interface SearchPayload {
   query: string;
@@ -18,6 +20,14 @@ export interface FetchPayload {
   finalUrl: string;
   content: string;
   truncated: boolean;
+  /** Characters of content returned in this response. */
+  contentLength: number;
+  /** Rough token estimate of returned content (chars/4, ceiling). Labeled estimate, not exact. */
+  estTokens: number;
+  /** Characters available before truncation; present only when truncated. */
+  totalLength?: number;
+  /** Detected media type when it shaped processing (currently set for PDFs). */
+  mediaType?: string;
 }
 
 export interface ToolMeta {

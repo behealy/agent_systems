@@ -26,7 +26,7 @@ function tools(): { t: WebTools; cleanup: () => void } {
   const dir = mkdtempSync(path.join(tmpdir(), "wts-md-"));
   const cfg: Config = {
     port: 0, dataDir: "", searchTtlMs: 1, fetchTtlMs: 1,
-    fetchTimeoutMs: 30000, fetchMaxBytes: 10485760,
+    fetchTimeoutMs: 30000, fetchMaxBytes: 10485760, searchSnippetMaxChars: 500, pdfParseTimeoutMs: 15000,
   };
   const cache = new CacheStore(path.join(dir, "cache.db"));
   const stats = new StatsStore(path.join(dir, "stats.db"));

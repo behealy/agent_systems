@@ -10,6 +10,7 @@ const base: Config = {
   fetchTimeoutMs: 30000,
   fetchMaxBytes: 10485760,
   searchSnippetMaxChars: 500,
+  pdfParseTimeoutMs: 15000,
   tavilyApiKey: "SERVER-DEFAULT-KEY",
   braveApiKey: undefined,
   searxngBaseUrl: undefined,

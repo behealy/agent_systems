@@ -22,6 +22,7 @@ export function resolveKey(provider: ProviderName, ctx: ClientContext, cfg: Conf
       if (cfg.braveApiKey) return { key: cfg.braveApiKey, label: "server-default/brave" };
       return undefined;
     case "searxng":
+    case "youcom":
     case "duckduckgo":
       return { key: "", label: `server-default/${provider}` }; // free backends need no key
   }

@@ -1,11 +1,12 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CacheStore } from "../src/cache.js";
 import { StatsStore } from "../src/stats.js";
-import { WebTools, parseMediaType, isReadableMediaType, sanitizeResults } from "../src/tools.js";
-import { cacheKey } from "../src/normalize.js";
+import { WebTools, buildChain, estimateTokens, inferMediaTypeFromPath, isReadableMediaType, parseMediaType, sanitizeResults } from "../src/tools.js";
+import { cacheKey, normalizeUrl } from "../src/normalize.js";
 import type { Config } from "../src/config.js";
 import type { ClientContext } from "../src/types.js";
 
@@ -21,6 +22,7 @@ function makeCfg(overrides: Partial<Config> = {}): Config {
     fetchTimeoutMs: 30000,
     fetchMaxBytes: 10485760,
     searchSnippetMaxChars: 500,
+    pdfParseTimeoutMs: 15000,
     tavilyApiKey: "tavily-default",
     braveApiKey: "brave-default",
     searxngBaseUrl: "http://searxng.local",
@@ -403,5 +405,109 @@ describe("cache persistence across restart (4.3)", () => {
     expect(upstream).toBe(1);
     t2["deps"].cache.close(); t2["deps"].stats.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("chain wiring with youcom (7.2)", () => {
+  const noFetch = (async () => { throw new Error("not called"); }) as typeof fetch;
+  it("full order tavily>brave>searxng>youcom>duckduckgo; youcom+ddg present with no keys", () => {
+    const full = buildChain("q", 5, ctx, makeCfg(), noFetch);
+    expect(full.map((b) => b.backend)).toEqual(["tavily", "brave", "searxng", "youcom", "duckduckgo"]);
+    const bare = buildChain("q", 5, { clientId: "x" }, makeCfg({ tavilyApiKey: undefined, braveApiKey: undefined, searxngBaseUrl: undefined }), noFetch);
+    expect(bare.map((b) => b.backend)).toEqual(["youcom", "duckduckgo"]);
+  });
+});
+
+describe("fetch size metadata (8.1/8.2)", () => {
+  it("estimateTokens is ceil(len/4)", () => {
+    expect(estimateTokens("")).toBe(0);
+    expect(estimateTokens("x".repeat(9))).toBe(3);
+  });
+
+  it("fresh truncated fetch reports contentLength, estTokens, and totalLength", async () => {
+    const h = harness({ "example.com": () => new Response(`<html><body>${"x".repeat(5000)}</body></html>`, { headers: { "content-type": "text/html" } }) });
+    const out = await h.tools.fetchPage("https://example.com", 100, ctx);
+    expect(out.payload?.truncated).toBe(true);
+    expect(out.payload?.contentLength).toBe(100);
+    expect(out.payload?.totalLength).toBe(5000);
+    expect(out.payload?.estTokens).toBe(25);
+    h.cleanup();
+  });
+
+  it("untruncated fetch omits totalLength", async () => {
+    const h = harness({ "example.com": () => html() });
+    const out = await h.tools.fetchPage("https://example.com", 1000, ctx);
+    expect(out.payload?.truncated).toBe(false);
+    expect("totalLength" in (out.payload ?? {})).toBe(false);
+    expect(out.payload?.contentLength).toBe(5);
+    h.cleanup();
+  });
+
+  it("legacy cached payload (no metadata fields) is served with computed metadata", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "wts-legacy-"));
+    const cache = new CacheStore(path.join(dir, "cache.db"));
+    const stats = new StatsStore(path.join(dir, "stats.db"));
+    const url = normalizeUrl("https://legacy.example.com");
+    cache.set("web_fetch", cacheKey("web_fetch", { url, maxLength: 1000 }),
+      JSON.stringify({ url, finalUrl: url, content: "abcde", truncated: false }), Date.now());
+    const tools = new WebTools({
+      cfg: makeCfg(), cache, stats,
+      fetchImpl: (async () => { throw new Error("must not fetch"); }) as typeof fetch,
+    });
+    const out = await tools.fetchPage("https://legacy.example.com", 1000, ctx);
+    expect(out.cached).toBe(true);
+    expect(out.payload?.contentLength).toBe(5);
+    expect(out.payload?.estTokens).toBe(2);
+    expect("totalLength" in out.payload!).toBe(false);
+    cache.close(); stats.close(); rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("pdf + non-html routing (9.2/9.3)", () => {
+  const pdfBuf = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "two-page.pdf"));
+  const corruptBuf = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "corrupt.pdf"));
+
+  it("inferMediaTypeFromPath table", () => {
+    expect(inferMediaTypeFromPath("https://a.com/x.PDF")).toBe("application/pdf");
+    expect(inferMediaTypeFromPath("https://a.com/x.pdf?y=1")).toBe("application/pdf");
+    expect(inferMediaTypeFromPath("https://a.com/x")).toBeUndefined();
+    expect(inferMediaTypeFromPath("garbage")).toBeUndefined();
+  });
+
+  it("application/pdf response returns extracted text with mediaType and size metadata", async () => {
+    const h = harness({ "example.com": () => new Response(pdfBuf, { headers: { "content-type": "application/pdf" } }) });
+    const out = await h.tools.fetchPage("https://example.com/report.pdf", 5000, ctx);
+    expect(out.payload?.content).toContain("FIRSTPAGE-TEXT-42");
+    expect(out.payload?.mediaType).toBe("application/pdf");
+    expect(out.payload?.contentLength).toBe(out.payload?.content.length);
+    expect(out.payload?.estTokens).toBeGreaterThan(0);
+    const out2 = await h.tools.fetchPage("https://example.com/report.pdf", 5000, ctx);
+    expect(out2.cached).toBe(true);
+    expect(out2.payload?.mediaType).toBe("application/pdf");
+    h.cleanup();
+  });
+
+  it(".pdf URL served as application/octet-stream still routes to extraction", async () => {
+    const h = harness({ "example.com": () => new Response(pdfBuf, { headers: { "content-type": "application/octet-stream" } }) });
+    const out = await h.tools.fetchPage("https://example.com/doc.pdf", 5000, ctx);
+    expect(out.payload?.content).toContain("SECONDPAGE-TEXT-43");
+    h.cleanup();
+  });
+
+  it("corrupt pdf -> structured reason error and nothing is cached", async () => {
+    const h = harness({ "example.com": () => new Response(corruptBuf, { headers: { "content-type": "application/pdf" } }) });
+    const out = await h.tools.fetchPage("https://example.com/bad.pdf", 5000, ctx);
+    expect(out.error).toMatch(/pdf extraction failed \(corrupt\)/);
+    const out2 = await h.tools.fetchPage("https://example.com/bad.pdf", 5000, ctx);
+    expect(h.calls["example.com"]).toBe(2); // second call hit upstream again -> not cached
+    h.cleanup();
+  });
+
+  it("image/png refusal names the detected media type", async () => {
+    const h = harness({ "example.com": () => new Response("PNG", { headers: { "content-type": "image/png" } }) });
+    const out = await h.tools.fetchPage("https://example.com/i.png", 1000, ctx);
+    expect(out.error).toContain("image/png");
+    expect(out.error).toMatch(/not fetched by this tool/);
+    h.cleanup();
   });
 });

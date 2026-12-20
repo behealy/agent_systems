@@ -19,6 +19,7 @@
     "better-sqlite3": "^13.2.0",
     "express": "^5.3.0",
     "node-html-parser": "^9.0.22",
+    "pdfjs-dist": "^6.5.438",
     "turndown": "^7.2.5",
     "zod": "^4.6.7"
   },
