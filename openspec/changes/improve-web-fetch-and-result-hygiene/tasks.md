@@ -21,4 +21,4 @@
 
 ## 5. Integration check
 
-- [ ] 5.1 Run the full suite (`npm test`) plus a live smoke against the dev server (`npm run dev`, then two MCP calls: `web_search` and `web_fetch` on a real page) confirming: results have bounded snippets and unique URLs; fetch output is Markdown; `/stats` unaffected.
+- [x] 5.1 Run the full suite (`npm test`) plus a live smoke against the dev server (`npm run dev`, then two MCP calls: `web_search` and `web_fetch` on a real page) confirming: results have bounded snippets and unique URLs; fetch output is Markdown; `/stats` unaffected.
