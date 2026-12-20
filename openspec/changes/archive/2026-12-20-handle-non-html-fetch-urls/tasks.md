@@ -13,3 +13,7 @@
 ## 3. Verification
 
 - [x] 3.1 Run `npm test`; live smoke against the dev server: `web_fetch` a real public PDF (e.g. an arXiv abstract) confirming extracted text and `mediaType`, then repeat to confirm a cache hit with metadata, and `web_fetch` a `.jpg` URL confirming the named-type refusal.
+
+## Implementation note (2026-12-20, post-review)
+
+Task 1.1 was implemented with `pdf-parse` v2 as written. During the dependency security pass the maintainer requested replacing the (inactive, solo-maintainer) `pdf-parse` wrapper with a direct `pdfjs-dist` v6 dependency; `src/pdf.ts` now calls `getDocument` from `pdfjs-dist/legacy/build/pdf.mjs` behind the identical `extractPdfText`/`PdfError` seam. All tests for this change pass unchanged; live arXiv PDF smoke re-verified byte-identical.
