@@ -9,7 +9,7 @@ Store the raw body of fetched HTML-family pages so cached URLs answer any reques
 ### Requirement: Shared result cache
 The server SHALL cache search and fetch results keyed only by tool and normalized request arguments (never by client identity or headers), with a configurable TTL (default 7 days). When a fresh upstream call fails and an expired cache entry exists, the server SHALL serve the expired entry clearly labeled as stale. The cache MUST persist on disk across restarts, and entries MUST be retained indefinitely (no eviction); TTL governs freshness only, never deletion.
 
-For HTML-family documents (HTML/plain-text/XML/JSON types), the server SHALL additionally store the unmodified response body (raw) together with its final URL and media type, under the same retention rules as derived entries. Raw bodies SHALL only exist for documents that passed the fetch size limit (no separate storage limit applies), and MUST NOT be stored for PDFs or any other resource type. When a request matches a stored raw document but has no derived entry for its arguments (for example a previously unrequested maximum length), the server SHALL serve the result by converting the stored raw body without making an upstream request. When an upstream fetch fails and an expired stored raw document exists, the server SHALL serve content re-derived from that raw body at the requested arguments, clearly labeled as stale; when no raw body exists (legacy entries, PDFs), the server SHALL serve the stored derived entry as stale, as before.
+For readable-family documents (HTML/plain-text/XML/JSON types), the server SHALL additionally store the unmodified response body (raw) together with its final URL and media type, under the same retention rules as derived entries. Raw bodies SHALL only exist for documents that passed the fetch size limit (no separate storage limit applies), and MUST NOT be stored for PDFs or any other resource type. When a request matches a stored raw document but has no derived entry for its arguments (for example a previously unrequested maximum length), the server SHALL serve the result by converting the stored raw body without making an upstream request, store it as a new derived entry, and serve it without a stale label (the conversion is deterministic and does not depend on upstream state). When an upstream fetch fails and a derived entry for the requested arguments exists, the server SHALL serve that entry as stale, as before; when it does not exist but a raw document does, the server SHALL serve content derived from the raw body rather than an error.
 
 #### Scenario: Second client hits cache
 - **WHEN** client B requests the same URL via `web_fetch` shortly after client A's request completed
@@ -31,9 +31,9 @@ For HTML-family documents (HTML/plain-text/XML/JSON types), the server SHALL add
 - **WHEN** a URL whose raw body is cached is requested with a maximum length never requested before
 - **THEN** the server returns the converted content for that length without any upstream request
 
-#### Scenario: Stale re-derivation at an unseen shape
-- **WHEN** the upstream fetch fails, a stored raw document exists past its TTL, and no derived entry exists for the requested arguments
-- **THEN** the server returns content derived from the stored raw body, labeled stale, rather than an error
+#### Scenario: Re-derivation while upstream is down
+- **WHEN** the upstream fetch fails, no derived entry exists for the requested arguments, and a stored raw document does
+- **THEN** the server returns content derived from the stored raw body rather than an error
 
 ### Requirement: MCP web fetch tool
 The server SHALL expose an MCP `web_fetch` tool that retrieves the content of a web resource at a given URL and returns it as text (Markdown for HTML pages), truncated to a caller-requested maximum length. Markdown conversion MUST preserve headings, lists, links, tables, and fenced code blocks, and MUST drop non-content elements. The server MUST bound every upstream fetch with a configurable wall-clock timeout and a configurable maximum response size enforced against the streamed body.

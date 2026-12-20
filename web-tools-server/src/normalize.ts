@@ -22,6 +22,9 @@ export function normalizeUrl(raw: string): string {
 /**
  * Cache key = tool + normalized request args ONLY.
  * Client identity, headers, and API keys must never enter this.
+ * Derived (tier-2) rows use this key; raw documents (tier-1) are keyed by the
+ * normalized URL alone via CacheStore.getDocument/setDocument, so one page has
+ * exactly one stored raw regardless of how many shapes were requested.
  */
 export function cacheKey(tool: string, args: Record<string, unknown>): string {
   const stable = JSON.stringify(args, (_k, v) =>
