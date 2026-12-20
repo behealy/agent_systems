@@ -17,6 +17,7 @@ const cfg: Config = {
   fetchTimeoutMs: 30000,
   fetchMaxBytes: 10485760,
   searchSnippetMaxChars: 500,
+  pdfParseTimeoutMs: 15000,
   tavilyApiKey: "SUPER-SECRET-TAVILY-KEY",
   braveApiKey: "SUPER-SECRET-BRAVE-KEY",
   searxngBaseUrl: undefined,
@@ -73,9 +74,17 @@ describe("HTTP surface (1.1/1.2/5.1/5.2)", () => {
   it("MCP tools/list exposes web_search and web_fetch", async () => {
     const res = await mcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
     const data = await sseJson(res);
-    const tools = (data as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name);
+    const listed = (data as { result: { tools: { name: string; description?: string }[] } }).result.tools;
+    const tools = listed.map((t) => t.name);
     expect(tools).toContain("web_search");
     expect(tools).toContain("web_fetch");
+    // 2.3: fetch description states pages + PDF + size metadata; search lists youcom
+    const fetchDesc = listed.find((t) => t.name === "web_fetch")!.description ?? "";
+    expect(fetchDesc).toMatch(/Markdown/i);
+    expect(fetchDesc).toContain("PDF");
+    expect(fetchDesc).toContain("estTokens");
+    const searchDesc = listed.find((t) => t.name === "web_search")!.description ?? "";
+    expect(searchDesc).toContain("You.com");
   });
 
   it("per-client counters track distinct clients and /stats never contains keys (5.1/5.2)", async () => {

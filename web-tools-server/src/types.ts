@@ -26,6 +26,8 @@ export interface FetchPayload {
   estTokens: number;
   /** Characters available before truncation; present only when truncated. */
   totalLength?: number;
+  /** Detected media type when it shaped processing (currently set for PDFs). */
+  mediaType?: string;
 }
 
 export interface ToolMeta {

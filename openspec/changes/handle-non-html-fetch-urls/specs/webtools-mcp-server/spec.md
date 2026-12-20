@@ -21,6 +21,14 @@ Every response SHALL include content-size metadata (`contentLength`, `estTokens`
 - **WHEN** a client calls `web_fetch` with the URL of an HTML page
 - **THEN** the server returns the page's content as Markdown with tables, links, and headings preserved
 
+#### Scenario: Truncated response reports full size
+- **WHEN** a client calls `web_fetch` with a maximum length smaller than the resource's extracted content
+- **THEN** the response has `truncated: true`, `contentLength` equal to the returned length, and `totalLength` equal to the full extracted length
+
+#### Scenario: Cache hit carries size metadata
+- **WHEN** a `web_fetch` request is served from cache
+- **THEN** the response includes `contentLength` and `estTokens` for the served content
+
 #### Scenario: PDF URL returns extracted text
 - **WHEN** a client calls `web_fetch` with a URL serving `application/pdf` that has a text layer
 - **THEN** the server returns the PDF's extracted text, labeled with `mediaType: "application/pdf"`, subject to the same truncation and size metadata rules as pages

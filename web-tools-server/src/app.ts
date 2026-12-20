@@ -26,7 +26,7 @@ export function makeMcpServer(tools: WebTools, ctx: ClientContext): McpServer {
     "web_search",
     {
       title: "Web search",
-      description: "Search the web via the shared backend chain (Tavily, Brave, SearXNG, DuckDuckGo) with a shared cache.",
+      description: "Search the web via the shared backend chain (Tavily, Brave, SearXNG, You.com, DuckDuckGo) with a shared cache.",
       inputSchema: {
         query: z.string().describe("The search query"),
         maxResults: z.number().int().min(1).max(20).optional().describe("Maximum number of results (default 5)"),
@@ -43,7 +43,7 @@ export function makeMcpServer(tools: WebTools, ctx: ClientContext): McpServer {
     "web_fetch",
     {
       title: "Web fetch",
-      description: "Fetch the text content of an HTML page through the shared cache.",
+      description: "Fetch a web resource as text: HTML pages are returned as Markdown; PDFs (by content type or .pdf URL) return extracted text layer. Other media types are refused with the detected type named. Responses carry size metadata: contentLength, estTokens, and totalLength when truncated. Shared cache applies.",
       inputSchema: {
         url: z.string().url().describe("The URL to fetch"),
         maxLength: z.number().int().min(100).max(100000).optional().describe("Max characters of extracted text (default 20000)"),

@@ -5,6 +5,7 @@ import { resolveKey } from "./keys.js";
 import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch, youcomSearch, type FetchImpl } from "./backends.js";
 import { cacheKey, normalizeUrl } from "./normalize.js";
 import { htmlToMarkdown } from "./markdown.js";
+import { extractPdfText, PdfError } from "./pdf.js";
 import type { ClientContext, FetchOutcome, FetchPayload, ProviderName, SearchOutcome, SearchPayload, SearchResult } from "./types.js";
 
 export interface BackendCall {
@@ -125,29 +126,59 @@ export class WebTools {
           signal: ctrl.signal,
         });
         if (!res.ok) throw new Error(`upstream status ${res.status}`);
-        const ctype = parseMediaType(res.headers.get("content-type") ?? "");
-        if (!isReadableMediaType(ctype)) {
-          return { error: `unsupported content type: ${ctype || "unknown"} (only HTML/text pages are supported)`, cached: false, stale: false, servedBy: "upstream" };
-        }
+        const rawCtype = parseMediaType(res.headers.get("content-type") ?? "");
+        const inferred = rawCtype === "" || rawCtype === "application/octet-stream"
+          ? inferMediaTypeFromPath(res.url || url)
+          : undefined;
+        const ctype = inferred ?? rawCtype;
         const declaredLen = Number(res.headers.get("content-length") ?? "NaN");
         if (Number.isFinite(declaredLen) && declaredLen > this.deps.cfg.fetchMaxBytes) {
           return { error: `page exceeds maximum size (${declaredLen} bytes > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
         }
-        let html: string;
-        try {
-          html = await readBodyCapped(res, this.deps.cfg.fetchMaxBytes, ctrl);
-        } catch (err) {
-          if (err instanceof SizeLimitError) {
-            return { error: `page exceeds maximum size (streamed body > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
-          }
-          throw err;
-        }
+
         let content: string;
-        try {
-          content = htmlToMarkdown(html, res.url || url);
-        } catch {
-          content = htmlToText(html); // documented fallback for malformed HTML (design risk 1)
+        let mediaType: string | undefined;
+        if (ctype === "application/pdf") {
+          let buf: Buffer;
+          try {
+            buf = await readBodyBufferCapped(res, this.deps.cfg.fetchMaxBytes, ctrl);
+          } catch (err) {
+            if (err instanceof SizeLimitError) {
+              return { error: `page exceeds maximum size (streamed body > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
+            }
+            throw err;
+          }
+          try {
+            content = (await extractPdfText(buf, this.deps.cfg.pdfParseTimeoutMs)).text;
+          } catch (err) {
+            if (err instanceof PdfError) {
+              return { error: `pdf extraction failed (${err.reason}) for ${url}`, cached: false, stale: false, servedBy: "upstream" };
+            }
+            throw err;
+          }
+          mediaType = "application/pdf";
+        } else if (isReadableMediaType(ctype)) {
+          let html: string;
+          try {
+            html = (await readBodyBufferCapped(res, this.deps.cfg.fetchMaxBytes, ctrl)).toString("utf8");
+          } catch (err) {
+            if (err instanceof SizeLimitError) {
+              return { error: `page exceeds maximum size (streamed body > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
+            }
+            throw err;
+          }
+          try {
+            content = htmlToMarkdown(html, res.url || url);
+          } catch {
+            content = htmlToText(html); // documented fallback for malformed HTML (design risk 1)
+          }
+        } else {
+          return {
+            error: `unsupported content type: ${ctype || "unknown"} - web_fetch extracts HTML pages and PDFs; this media type is not fetched by this tool`,
+            cached: false, stale: false, servedBy: "upstream",
+          };
         }
+
         const totalLength = content.length;
         const truncated = totalLength > maxLength;
         if (truncated) content = content.slice(0, maxLength);
@@ -156,6 +187,7 @@ export class WebTools {
           contentLength: content.length,
           estTokens: estimateTokens(content),
           ...(truncated ? { totalLength } : {}),
+          ...(mediaType ? { mediaType } : {}),
         };
         this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now());
         return { payload, cached: false, stale: false, servedBy: "upstream" };
@@ -246,6 +278,16 @@ export function sanitizeResults(results: SearchResult[], maxChars: number): Sear
   return out;
 }
 
+/** Infer media type from the URL path when the response type is absent or generic. */
+export function inferMediaTypeFromPath(rawUrl: string): string | undefined {
+  try {
+    if (new URL(rawUrl).pathname.toLowerCase().endsWith(".pdf")) return "application/pdf";
+  } catch {
+    /* unparseable */
+  }
+  return undefined;
+}
+
 class SizeLimitError extends Error {}
 
 /**
@@ -253,8 +295,8 @@ class SizeLimitError extends Error {}
  * throws SizeLimitError once the body exceeds maxBytes (Content-Length is not
  * trusted). Falls back to res.text() when there is no stream body.
  */
-async function readBodyCapped(res: Response, maxBytes: number, ctrl: AbortController): Promise<string> {
-  if (!res.body) return res.text();
+async function readBodyBufferCapped(res: Response, maxBytes: number, ctrl: AbortController): Promise<Buffer> {
+  if (!res.body) return Buffer.from(await res.text(), "utf8");
   const reader = res.body.getReader();
   const chunks: Buffer[] = [];
   let total = 0;
@@ -273,7 +315,7 @@ async function readBodyCapped(res: Response, maxBytes: number, ctrl: AbortContro
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
 }
 
 export function htmlToText(html: string): string {

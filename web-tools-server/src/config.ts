@@ -11,6 +11,8 @@ export interface Config {
   fetchMaxBytes: number;
   /** Max search snippet length in chars after hygiene (default 500). */
   searchSnippetMaxChars: number;
+  /** PDF text extraction timeout in ms (default 15s). */
+  pdfParseTimeoutMs: number;
   /** Default (server-held) provider keys. */
   tavilyApiKey?: string;
   braveApiKey?: string;
@@ -34,6 +36,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     fetchTimeoutMs: num(env, "FETCH_TIMEOUT_MS", 30_000),
     fetchMaxBytes: num(env, "FETCH_MAX_BYTES", 10 * 1024 * 1024),
     searchSnippetMaxChars: num(env, "SEARCH_SNIPPET_MAX_CHARS", 500),
+    pdfParseTimeoutMs: num(env, "PDF_PARSE_TIMEOUT_MS", 15_000),
 
     tavilyApiKey: env["TAVILY_API_KEY"] || undefined,
     braveApiKey: env["BRAVE_API_KEY"] || undefined,
