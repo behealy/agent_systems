@@ -70,6 +70,8 @@ export class WebTools {
         const rk = resolveKey(call.backend, ctx, this.deps.cfg);
         try {
           const results = sanitizeResults(await call.run(), this.deps.cfg.searchSnippetMaxChars);
+          // Empty-check AFTER sanitizing: a backend that returns only junk
+          // rows (no usable URLs) must fall through like one that errored.
           if (results.length === 0) throw new BackendUnavailable(call.backend, "empty");
           keyLabel = rk?.label;
           const payload: SearchPayload = { query, backend: call.backend, keyLabel, results };
@@ -114,6 +116,10 @@ export class WebTools {
     }
 
     const outcome = await this.flights.do(key, async (): Promise<FetchOutcome> => {
+      // fetch() waits forever by default - a stalled server would hold the
+      // request (and its single-flight slot) open indefinitely, so every call
+      // gets a wall-clock budget. ctrl exists so other reasons (size cap
+      // below) can abort the same in-flight request, not just the timeout.
       const ctrl = new AbortController();
       const timeout = AbortSignal.timeout(this.deps.cfg.fetchTimeoutMs);
       timeout.addEventListener("abort", () => ctrl.abort(new Error("timeout")));
@@ -126,10 +132,15 @@ export class WebTools {
         if (!res.ok) throw new Error(`upstream status ${res.status}`);
         const ctype = parseMediaType(res.headers.get("content-type") ?? "");
         if (!isReadableMediaType(ctype)) {
+          // Refuse non-documents on the headers alone - no point downloading
+          // a zip or video just to report it is unsupported.
           return { error: `unsupported content type: ${ctype || "unknown"} (only HTML/text pages are supported)`, cached: false, stale: false, servedBy: "upstream" };
         }
         const declaredLen = Number(res.headers.get("content-length") ?? "NaN");
         if (Number.isFinite(declaredLen) && declaredLen > this.deps.cfg.fetchMaxBytes) {
+          // Fast path: the server volunteered that it is too big. This header
+          // is only a hint - absent or lying values are caught by the
+          // streaming cap below, which is the actual guarantee.
           return { error: `page exceeds maximum size (${declaredLen} bytes > ${this.deps.cfg.fetchMaxBytes})`, cached: false, stale: false, servedBy: "upstream" };
         }
         let html: string;
@@ -160,6 +171,9 @@ export class WebTools {
     });
 
     if (outcome.error) {
+      // "unsupported content type" will fail identically on retry, so stale
+      // fallback is pointless; timeouts/5xx/etc are transient, so an expired
+      // cached copy beats an error.
       const nonRetryable = outcome.error.includes("unsupported content type");
       if (entry && !nonRetryable) {
         this.deps.stats.record(ctx.clientId, "web_fetch", "stale", undefined, this.now());
@@ -177,7 +191,11 @@ function CacheFresh(insertTs: number, ttlMs: number, now: number): boolean {
   return now - insertTs <= ttlMs;
 }
 
-/** Node >= 20 keeps AbortSignal.timeout timers alive; clear when possible. */
+/**
+ * AbortSignal.timeout() holds its timer until it fires; without releasing
+ * early every successful fetch would leave a dangling timer for up to the
+ * full timeout. Node >= 20 exposes Symbol.dispose for exactly this cleanup.
+ */
 function clearTimeout0(signal: AbortSignal): void {
   const s = signal as AbortSignal & { [Symbol.dispose]?: () => void };
   s[Symbol.dispose]?.();
@@ -189,8 +207,10 @@ export function parseMediaType(contentType: string): string {
 }
 
 /**
- * Anchored allowlist of readable document types. Explicitly refuses JavaScript
- * types and anything not anchored (e.g. "text/html-x" is rejected).
+ * Allowlist of readable document types, anchored to exact media types.
+ * An allowlist (not a denylist) because the previous unanchored regex matched
+ * anything *containing* "text/html" (e.g. "text/html-x" passed), and script
+ * files are text-like enough to look safe to extract but useless as content.
  */
 export function isReadableMediaType(t: string): boolean {
   if (/^text\/(?:x-)?(?:java|ecma)script$/.test(t)) return false;
@@ -201,9 +221,12 @@ export function isReadableMediaType(t: string): boolean {
 }
 
 /**
- * Central result hygiene applied to whichever backend won, before caching:
- * drop non-http(s)/unparseable URLs, dedupe by normalized URL (keep first),
- * collapse snippet whitespace and truncate to maxChars.
+ * Central result hygiene applied to whichever backend won, before caching.
+ * Lives in the tools layer, not per-backend, so every current and future
+ * backend inherits the guarantee and cached payloads stay uniform.
+ * Drops non-http(s)/unparseable URLs, dedupes by *normalized* URL (the same
+ * page with different tracking params must not consume two results), and
+ * bounds snippets - some backends dump whole pages into snippet fields.
  */
 export function sanitizeResults(results: SearchResult[], maxChars: number): SearchResult[] {
   const seen = new Set<string>();

@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { htmlToMarkdown } from "../src/markdown.js";
 
+/*
+ * Fixture-driven checks for htmlToMarkdown. Each case pins one behavior the
+ * design doc required: junk removal, absolute URLs, badge-image dropping,
+ * GFM tables (Turndown has none built in), and long-URL stripping.
+ */
+
 const BASE = "https://example.com/docs/page";
 
 describe("markdown extraction (3.1/3.2)", () => {
