@@ -30,6 +30,7 @@ const collapse = (s: string): string => s.replace(/\s+/g, " ").trim();
 
 interface TableCell { text: string; across: number; down: number }
 
+/** Pull every tr's cells out as {text, colspan, rowspan}, spans clamped to the grid budget. */
 function rowCells(table: HTMLElement): TableCell[][] {
   const rows = Array.from(table.querySelectorAll("tr"));
   const out: TableCell[][] = [];
@@ -48,9 +49,30 @@ function rowCells(table: HTMLElement): TableCell[][] {
 }
 
 /**
- * Lay the table out on a grid like a browser does (colspan/rowspan rendered by
- * repeating cells), then write a GFM pipe table. Header row = first row if it
- * has any th cell or sits in a thead; otherwise a synthetic empty header.
+ * Serialize an already-parsed <table> DOM node as a GitHub-flavored Markdown
+ * pipe table. HTML parsing is NOT done here (node-html-parser + Turndown's
+ * own parser handle that); this is only the table -> Markdown serialization,
+ * needed because Turndown ships no table rule and its default flattening
+ * destroys cell/column structure.
+ *
+ * The three non-obvious jobs this does:
+ * 1. Rectangularize: HTML tables are jagged (colspan/rowspan), GFM tables
+ *    must be a strict grid. Spans are rendered by repeating the cell text
+ *    into every grid slot they cover - a lossy but readable choice, since
+ *    Markdown cannot express merged cells.
+ * 2. Satisfy GFM syntax: a header row + `| --- |` separator are mandatory,
+ *    so a headerless table gets a synthetic empty header rather than
+ *    dropping its data.
+ * 3. Escape pipes per GFM's rule (a pipe preceded by an even run of
+ *    backslashes) so a cell containing "|" cannot split the row.
+ *
+ * Hostile-markup budget: spans are clamped to MAX_COLUMNS/MAX_ROWS so a
+ * crafted rowspan="999999" cannot inflate the grid (and output size)
+ * quadratically. Throws are caught by the caller's rule (renders "") and
+ * ultimately by fetchPage's htmlToText fallback; never fatal.
+ *
+ * Accepted losses vs. a browser: nested cell markup collapses to text,
+ * tfoot renders in document order, merged cells repeat their text.
  */
 export function tableToGfm(table: HTMLElement): string {
   const rows = rowCells(table);
@@ -131,6 +153,8 @@ export function htmlToMarkdown(html: string, baseUrl?: string): string {
     bulletListMarker: "-",
   });
   td.addRule("gfmTable", {
+    // Claims the whole <table> subtree; turndown's flattened children
+    // (_content) are discarded because tableToGfm re-walks the DOM itself.
     filter: (node) => node.nodeName === "TABLE",
     replacement: (_content, node) => {
       try {
