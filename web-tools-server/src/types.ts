@@ -2,6 +2,8 @@ export interface SearchResult {
   title: string;
   url: string;
   snippet: string;
+  /** ISO-8601 publication date supplied by the backend, if any (omitted when absent/unparseable). */
+  publishedAt?: string;
 }
 
 export type ProviderName = "tavily" | "brave" | "searxng" | "duckduckgo";

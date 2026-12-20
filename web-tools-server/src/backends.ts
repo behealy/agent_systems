@@ -31,6 +31,22 @@ async function jsonOrThrow(res: Response, backend: string): Promise<Record<strin
   return (await res.json()) as Record<string, unknown>;
 }
 
+/** Normalize a backend date value to a UTC ISO-8601 string; undefined when unparseable. */
+export function normalizeDate(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const s = value.trim();
+  if (s === "") return undefined;
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return undefined;
+  return d.toISOString();
+}
+
+/** Map an optional backend date field; omitted entirely when absent/unparseable. */
+function mapDate(dst: SearchResult, value: unknown): void {
+  const iso = normalizeDate(value);
+  if (iso !== undefined) dst.publishedAt = iso;
+}
+
 export async function tavilySearch(
   query: string,
   maxResults: number,
@@ -44,11 +60,15 @@ export async function tavilySearch(
   });
   const data = await jsonOrThrow(res, "tavily");
   const results = (data["results"] as Record<string, unknown>[] | undefined) ?? [];
-  return results.slice(0, maxResults).map((r) => ({
-    title: clean(String(r["title"] ?? "")),
-    url: String(r["url"] ?? ""),
-    snippet: clean(String(r["content"] ?? "")),
-  }));
+  return results.slice(0, maxResults).map((r) => {
+    const out: SearchResult = {
+      title: clean(String(r["title"] ?? "")),
+      url: String(r["url"] ?? ""),
+      snippet: clean(String(r["content"] ?? "")),
+    };
+    mapDate(out, r["published_date"]);
+    return out;
+  });
 }
 
 export async function braveSearch(
@@ -79,11 +99,15 @@ export async function searxngSearch(
   const res = await fetchImpl(url);
   const data = await jsonOrThrow(res, "searxng");
   const results = (data["results"] as Record<string, unknown>[] | undefined) ?? [];
-  return results.slice(0, maxResults).map((r) => ({
-    title: clean(String(r["title"] ?? "")),
-    url: String(r["url"] ?? ""),
-    snippet: clean(String(r["content"] ?? "")),
-  }));
+  return results.slice(0, maxResults).map((r) => {
+    const out: SearchResult = {
+      title: clean(String(r["title"] ?? "")),
+      url: String(r["url"] ?? ""),
+      snippet: clean(String(r["content"] ?? "")),
+    };
+    mapDate(out, r["publishedDate"]);
+    return out;
+  });
 }
 
 interface Parsed {
