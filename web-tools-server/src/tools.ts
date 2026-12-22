@@ -1,5 +1,5 @@
 import type { Config } from "./config.js";
-import type { CacheStore } from "./cache.js";
+import type { CacheStore, DocumentRow } from "./cache.js";
 import type { StatsStore } from "./stats.js";
 import { resolveKey } from "./keys.js";
 import { BackendUnavailable, braveSearch, duckduckgoSearch, searxngSearch, tavilySearch, youcomSearch, type FetchImpl } from "./backends.js";
@@ -117,6 +117,31 @@ export class WebTools {
       return { payload: withSizeMeta(JSON.parse(entry.payload) as FetchPayload), cached: true, stale: false, servedBy: "cache" };
     }
 
+    // Two-tier hit: we hold the raw document but never this exact shape
+    // (typically a new maxLength). Re-deriving is deterministic and free,
+    // so we MUST NOT refetch upstream just to reshape bytes we already have.
+    // Note this fires even when the stored raw is old: freshness is a
+    // per-shape concern, and retention is unbounded by design.
+    const doc = this.deps.cache.getDocument(url);
+    if (doc && !entry) {
+      const derived = await this.flights.do(key, async (): Promise<FetchOutcome> => {
+        try {
+          const payload = await deriveFromDocument(doc, maxLength, url);
+          this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now(), url);
+          return { payload, cached: true, stale: false, servedBy: "cache" };
+        } catch {
+          // Stored raw failed to convert at all (shouldn't happen - the same
+          // raw converted once before). Degrade to the normal upstream path
+          // rather than surfacing an internal cache error to the agent.
+          return { error: "re-derivation failed", cached: false, stale: false, servedBy: "upstream" };
+        }
+      });
+      if (!derived.error) {
+        this.deps.stats.record(ctx.clientId, "web_fetch", "hit", undefined, this.now());
+        return derived;
+      }
+    }
+
     const outcome = await this.flights.do(key, async (): Promise<FetchOutcome> => {
       // fetch() waits forever by default - a stalled server would hold the
       // request (and its single-flight slot) open indefinitely, so every call
@@ -150,6 +175,9 @@ export class WebTools {
 
         let content: string;
         let mediaType: string | undefined;
+        // Set when this response's raw body was stored as a document, so the
+        // derived row can record its provenance (null for PDFs and plain text).
+        let derivedFrom: string | null = null;
         if (ctype === "application/pdf") {
           let buf: Buffer;
           try {
@@ -179,6 +207,17 @@ export class WebTools {
             }
             throw err;
           }
+          // Readable-family raw is kept so future shapes (any maxLength)
+          // re-derive offline. Plain text/XML/JSON are stored verbatim and
+          // re-derived through the SAME converter the fetch path uses
+          // (htmlToMarkdown over non-HTML input degrades to text stripping,
+          // identically both times). PDFs stay text-only (raw bytes are huge
+          // and never re-derivable into new shapes anyway).
+          const storeRaw = isReadableMediaType(ctype);
+          if (storeRaw) {
+            this.deps.cache.setDocument(url, { raw: html, mediaType: ctype, finalUrl: res.url || url, fetchedTs: this.now() }, this.now());
+            derivedFrom = url;
+          }
           try {
             content = htmlToMarkdown(html, res.url || url);
           } catch {
@@ -201,7 +240,7 @@ export class WebTools {
           ...(truncated ? { totalLength } : {}),
           ...(mediaType ? { mediaType } : {}),
         };
-        this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now());
+        this.deps.cache.set("web_fetch", key, JSON.stringify(payload), this.now(), derivedFrom);
         return { payload, cached: false, stale: false, servedBy: "upstream" };
       } catch {
         return { error: `fetch failed for ${url}`, cached: false, stale: false, servedBy: "upstream" };
@@ -236,12 +275,41 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
-/** Fill size metadata on entries served from cache (incl. legacy entries written without it). */
+/**
+ * Fill size metadata on entries served from cache (incl. legacy entries written
+ * without it).
+ */
 function withSizeMeta(payload: FetchPayload): FetchPayload {
   return {
     ...payload,
     contentLength: payload.contentLength ?? payload.content.length,
     estTokens: payload.estTokens ?? estimateTokens(payload.content),
+  };
+}
+
+/**
+ * Rebuild a derived payload from a stored raw document - the offline twin of
+ * the network conversion path (same converter, same truncation, same size
+ * metadata), so a re-derived response is indistinguishable from a fetched one.
+ */
+export async function deriveFromDocument(doc: DocumentRow, maxLength: number, url: string): Promise<FetchPayload> {
+  let content: string;
+  try {
+    content = htmlToMarkdown(doc.raw, doc.finalUrl || url);
+  } catch {
+    content = htmlToText(doc.raw); // same malformed-HTML fallback as the fetch path
+  }
+  const totalLength = content.length;
+  const truncated = totalLength > maxLength;
+  if (truncated) content = content.slice(0, maxLength);
+  return {
+    url,
+    finalUrl: doc.finalUrl,
+    content,
+    truncated,
+    contentLength: content.length,
+    estTokens: estimateTokens(content),
+    ...(truncated ? { totalLength } : {}),
   };
 }
 

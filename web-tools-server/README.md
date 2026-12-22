@@ -73,6 +73,19 @@ this monorepo at `mypi/extensions/web-tools`). Enable it in
   errors, the call runs on the agent's local backends + local cache unchanged.
   Results served remotely say so (`servedBy: "web-tools-server"`).
 
+## Result cache
+
+Results are cached in SQLite under `DATA_DIR/cache.db` in two tiers:
+converted outputs keyed by request shape (`url` + `maxLength`), and the raw
+body of every successfully fetched readable document (HTML, plain text, XML,
+JSON) keyed by normalized URL. The raw tier lets any new request shape be
+re-derived offline — no upstream call — and lets a request whose shape was
+never seen succeed even while upstream is down.
+PDFs are cached as extracted text only; their raw bytes are never stored.
+
+Retention is unbounded: nothing is ever deleted automatically, TTL only marks
+entries stale for fallback. Disk is reclaimed by operator action only.
+
 ## Reading usage stats
 
 ```bash
@@ -95,3 +108,12 @@ DATA_DIR=./data npm run dev
 ```
 
 Design and requirements live in `../openspec/changes/add-webtools-mcp/`.
+
+Inspect cache growth on the host:
+
+```bash
+sqlite3 data/cache.db "SELECT (SELECT COUNT(*) FROM documents) AS raw_docs,
+  (SELECT COUNT(*) FROM cache) AS derived_rows,
+  ROUND((SELECT SUM(LENGTH(raw)) FROM documents)/1048576.0, 1) AS raw_mb,"
+  "ROUND((SELECT SUM(LENGTH(payload)) FROM cache)/1048576.0, 1) AS derived_mb;"
+```
