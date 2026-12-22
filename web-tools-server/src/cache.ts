@@ -6,6 +6,17 @@ export interface CacheEntry {
   key: string;
   payload: string;
   insertTs: number;
+  /**
+   * Per-row freshness window in ms (from the origin's Cache-Control), or null
+   * for the configured default TTL. Only ever SHORTER than the default:
+   * server policy is a ceiling, origin hints may tighten it, never extend it.
+   */
+  freshMs: number | null;
+}
+
+export interface DocValidators {
+  etag: string | null;
+  lastModified: string | null;
 }
 
 /** One stored raw HTML-family document, keyed by normalized URL. */
@@ -14,6 +25,11 @@ export interface DocumentRow {
   mediaType: string;
   finalUrl: string;
   fetchedTs: number;
+  /** HTTP validators for conditional revalidation (null when never stored). */
+  etag?: string | null;
+  lastModified?: string | null;
+  /** Observed Cache-Control max-age in ms; null = no usable hint. */
+  observedMaxAgeMs?: number | null;
 }
 
 export interface DerivedRow {
@@ -78,6 +94,14 @@ export class CacheStore {
     if (!cols.some((c) => c.name === "derived_from")) {
       this.db.exec(`ALTER TABLE cache ADD COLUMN derived_from TEXT`);
     }
+    // Per-row freshness window and the request shape, added with revalidation
+    // support; both nullable, old rows keep NULL (= default TTL, unknown shape).
+    if (!cols.some((c) => c.name === "fresh_ms")) {
+      this.db.exec(`ALTER TABLE cache ADD COLUMN fresh_ms INTEGER`);
+    }
+    if (!cols.some((c) => c.name === "max_length")) {
+      this.db.exec(`ALTER TABLE cache ADD COLUMN max_length INTEGER`);
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS documents (
         doc_key TEXT PRIMARY KEY,
@@ -87,48 +111,110 @@ export class CacheStore {
         fetched_ts INTEGER NOT NULL
       )
     `);
-    this.stmtGet = this.db.prepare("SELECT key, payload, insert_ts, derived_from FROM cache WHERE tool = ? AND key = ?");
+    // Validators live beside the raw they validate: a revalidation only makes
+    // sense for the exact stored body, so they travel with the document row.
+    const dcols = this.db.prepare(`PRAGMA table_info(documents)`).all() as { name: string }[];
+    if (!dcols.some((c) => c.name === "etag")) {
+      this.db.exec(`ALTER TABLE documents ADD COLUMN etag TEXT`);
+    }
+    if (!dcols.some((c) => c.name === "last_modified")) {
+      this.db.exec(`ALTER TABLE documents ADD COLUMN last_modified TEXT`);
+    }
+    if (!dcols.some((c) => c.name === "observed_max_age_ms")) {
+      this.db.exec(`ALTER TABLE documents ADD COLUMN observed_max_age_ms INTEGER`);
+    }
+    this.stmtGet = this.db.prepare("SELECT key, payload, insert_ts, fresh_ms FROM cache WHERE tool = ? AND key = ?");
     this.stmtSet = this.db.prepare(
-      `INSERT INTO cache (tool, key, payload, insert_ts, derived_from) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(tool, key) DO UPDATE SET payload = excluded.payload, insert_ts = excluded.insert_ts, derived_from = excluded.derived_from`,
+      `INSERT INTO cache (tool, key, payload, insert_ts, derived_from, fresh_ms, max_length) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(tool, key) DO UPDATE SET payload = excluded.payload, insert_ts = excluded.insert_ts, derived_from = excluded.derived_from, fresh_ms = excluded.fresh_ms, max_length = excluded.max_length`,
     );
-    this.stmtGetDoc = this.db.prepare("SELECT raw, media_type, final_url, fetched_ts FROM documents WHERE doc_key = ?");
+    this.stmtGetDoc = this.db.prepare("SELECT raw, media_type, final_url, fetched_ts, etag, last_modified, observed_max_age_ms FROM documents WHERE doc_key = ?");
     this.stmtSetDoc = this.db.prepare(
-      `INSERT INTO documents (doc_key, raw, media_type, final_url, fetched_ts) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(doc_key) DO UPDATE SET raw = excluded.raw, media_type = excluded.media_type, final_url = excluded.final_url, fetched_ts = excluded.fetched_ts`,
+      `INSERT INTO documents (doc_key, raw, media_type, final_url, fetched_ts, etag, last_modified, observed_max_age_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(doc_key) DO UPDATE SET raw = excluded.raw, media_type = excluded.media_type, final_url = excluded.final_url, fetched_ts = excluded.fetched_ts, etag = excluded.etag, last_modified = excluded.last_modified, observed_max_age_ms = excluded.observed_max_age_ms`,
     );
   }
 
   get(tool: string, key: string): CacheEntry | undefined {
     const row = this.stmtGet.get(tool, key) as
-      | { key: string; payload: string; insert_ts: number }
+      | { key: string; payload: string; insert_ts: number; fresh_ms: number | null }
       | undefined;
-    return row ? { key: row.key, payload: row.payload, insertTs: row.insert_ts } : undefined;
+    return row ? { key: row.key, payload: row.payload, insertTs: row.insert_ts, freshMs: row.fresh_ms } : undefined;
   }
 
   /**
    * Only server-side write path for derived rows. The server never deletes;
    * removal lives on the operator CLI (deleteDocuments/deleteDerived).
    */
-  set(tool: string, key: string, payload: string, now: number = Date.now(), derivedFrom: string | null = null): void {
-    this.stmtSet.run(tool, key, payload, now, derivedFrom);
+  set(
+    tool: string,
+    key: string,
+    payload: string,
+    now: number = Date.now(),
+    derivedFrom: string | null = null,
+    opts: { freshMs?: number | null; maxLength?: number | null } = {},
+  ): void {
+    this.stmtSet.run(tool, key, payload, now, derivedFrom, opts.freshMs ?? null, opts.maxLength ?? null);
   }
 
   getDocument(docKey: string): DocumentRow | null {
     const row = this.stmtGetDoc.get(docKey) as
-      | { raw: string; media_type: string; final_url: string; fetched_ts: number }
+      | { raw: string; media_type: string; final_url: string; fetched_ts: number; etag: string | null; last_modified: string | null; observed_max_age_ms: number | null }
       | undefined;
     return row
-      ? { raw: row.raw, mediaType: row.media_type, finalUrl: row.final_url, fetchedTs: row.fetched_ts }
+      ? {
+          raw: row.raw,
+          mediaType: row.media_type,
+          finalUrl: row.final_url,
+          fetchedTs: row.fetched_ts,
+          etag: row.etag,
+          lastModified: row.last_modified,
+          observedMaxAgeMs: row.observed_max_age_ms,
+        }
       : null;
   }
 
   setDocument(docKey: string, doc: DocumentRow, now: number = Date.now()): void {
-    this.stmtSetDoc.run(docKey, doc.raw, doc.mediaType, doc.finalUrl, doc.fetchedTs ?? now);
+    this.stmtSetDoc.run(docKey, doc.raw, doc.mediaType, doc.finalUrl, doc.fetchedTs ?? now, doc.etag ?? null, doc.lastModified ?? null, doc.observedMaxAgeMs ?? null);
   }
 
   static isFresh(entry: CacheEntry, ttlMs: number, now: number = Date.now()): boolean {
-    return now - entry.insertTs <= ttlMs;
+    return now - entry.insertTs <= (entry.freshMs ?? ttlMs);
+  }
+
+  // --- Revalidation support (add-agent-directed-refresh) --------------------
+
+  /**
+   * A 304 proves the stored body is current: bump its timestamps without
+   * touching the body. Servers may rotate ETags even on 304, so fresh
+   * validator headers replace the old ones (missing headers keep old values -
+   * a null here would strand us with no validators at all).
+   */
+  touchDocumentOn304(docKey: string, validators: DocValidators, observedMaxAgeMs: number | null, now: number = Date.now()): void {
+    this.db
+      .prepare(
+        `UPDATE documents SET fetched_ts = ?,
+           etag = COALESCE(?, etag),
+           last_modified = COALESCE(?, last_modified),
+           observed_max_age_ms = COALESCE(?, observed_max_age_ms)
+         WHERE doc_key = ?`,
+      )
+      .run(now, validators.etag, validators.lastModified, observedMaxAgeMs, docKey);
+  }
+
+  /** Mark every derived shape of one document fresh again (after 304 or 200). */
+  bumpDerivedFor(docKey: string, now: number, freshMs: number | null): void {
+    this.db
+      .prepare("UPDATE cache SET insert_ts = ?, fresh_ms = ? WHERE tool = 'web_fetch' AND derived_from = ?")
+      .run(now, freshMs, docKey);
+  }
+
+  /** Stored shapes (maxLength values) currently cached for one document. */
+  listDerivedShapes(docKey: string): number[] {
+    const rows = this.db
+      .prepare("SELECT max_length FROM cache WHERE tool = 'web_fetch' AND derived_from = ? AND max_length IS NOT NULL")
+      .all(docKey) as { max_length: number }[];
+    return rows.map((r) => r.max_length);
   }
 
   // --- Operator maintenance surface (add-cache-admin-purge) -----------------
