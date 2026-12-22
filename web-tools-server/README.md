@@ -75,6 +75,14 @@ this monorepo at `mypi/extensions/web-tools`). Enable it in
 
 ## Result cache
 
+`web_fetch` accepts `forceRefresh: true` for agents that know a page changed:
+instead of waiting out the TTL, the server revalidates the stored document
+with its saved `ETag`/`Last-Modified`. A `304` refreshes stored timestamps and
+serves the cache with no body transfer; a `200` replaces the stored raw
+document and re-derives every cached shape of that URL. A stricter origin
+`Cache-Control: max-age` than `FETCH_TTL_MS` shortens freshness for affected
+rows (it can never extend it). Ordinary requests never revalidate.
+
 Results are cached in SQLite under `DATA_DIR/cache.db` in two tiers:
 converted outputs keyed by request shape (`url` + `maxLength`), and the raw
 body of every successfully fetched readable document (HTML, plain text, XML,
@@ -84,7 +92,22 @@ never seen succeed even while upstream is down.
 PDFs are cached as extracted text only; their raw bytes are never stored.
 
 Retention is unbounded: nothing is ever deleted automatically, TTL only marks
-entries stale for fallback. Disk is reclaimed by operator action only.
+entries stale for fallback. Disk is reclaimed by operator action only:
+
+```bash
+# run inside the container (no HTTP admin surface on purpose - the server
+# listens unauthenticated on the LAN; the CLI requires container shell access)
+docker exec -it <container> sh -c 'cd /app && npm run cache -- stats'
+docker exec -it <container> sh -c 'cd /app && npm run cache -- purge raw --older-than 60 --dry-run'
+docker exec -it <container> sh -c 'cd /app && npm run cache -- purge raw --older-than 60'
+```
+
+`purge raw` frees the most disk and never breaks serving: derived rows stay and
+keep answering cached shapes; only brand-new shapes of purged URLs re-download.
+`purge derived` (e.g. after deploying a converter improvement) frees little but
+is safe: the next request re-derives from stored raw with no network. Both
+tiers accept `--older-than <days>`, `--larger-than <bytes>`, `--limit <n>`
+(oldest first), `--all`, and `--dry-run`; an unfiltered purge is refused.
 
 ## Reading usage stats
 

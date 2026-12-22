@@ -43,14 +43,15 @@ export function makeMcpServer(tools: WebTools, ctx: ClientContext): McpServer {
     "web_fetch",
     {
       title: "Web fetch",
-      description: "Fetch a web resource as text: HTML pages are returned as Markdown; PDFs (by content type or .pdf URL) return extracted text layer. Other media types are refused with the detected type named. Responses carry size metadata: contentLength, estTokens, and totalLength when truncated. Shared cache applies.",
+      description: "Fetch a web resource as text: HTML pages are returned as Markdown; PDFs (by content type or .pdf URL) return extracted text layer. Other media types are refused with the detected type named. Responses carry size metadata: contentLength, estTokens, and totalLength when truncated. Shared cache applies; set forceRefresh when you know the page changed and need the newest copy now (cheap conditional re-request when the site supports validators).",
       inputSchema: {
         url: z.string().url().describe("The URL to fetch"),
         maxLength: z.number().int().min(100).max(100000).optional().describe("Max characters of extracted text (default 20000)"),
+        forceRefresh: z.boolean().optional().describe("Bypass the fresh-cache read and revalidate with the origin (304-aware; refetches unconditionally when no validators are stored). Default false."),
       },
     },
-    async ({ url, maxLength }) => {
-      const out = await tools.fetchPage(url, maxLength ?? 20000, ctx);
+    async ({ url, maxLength, forceRefresh }) => {
+      const out = await tools.fetchPage(url, maxLength ?? 20000, ctx, forceRefresh ?? false);
       const body = out.error ? { error: out.error } : { ...out.payload, cached: out.cached, stale: out.stale };
       return { content: [{ type: "text" as const, text: JSON.stringify(body, null, 2) }], isError: !!out.error };
     },

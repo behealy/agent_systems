@@ -36,7 +36,7 @@ Returned results MUST be hygienic: snippets MUST be plain text with collapsed wh
 - **THEN** the tool returns a structured error indicating search failure rather than an empty result list
 
 ### Requirement: MCP web fetch tool
-The server SHALL expose an MCP `web_fetch` tool that retrieves the content of a web resource at a given URL and returns it as text (Markdown for HTML pages), truncated to a caller-requested maximum length. Markdown conversion MUST preserve headings, lists, links, tables, and fenced code blocks, and MUST drop non-content elements. The server MUST bound every upstream fetch with a configurable wall-clock timeout and a configurable maximum response size enforced against the streamed body.
+The server SHALL expose an MCP `web_fetch` tool that retrieves the content of a web resource at a given URL and returns it as text (Markdown for HTML pages), truncated to a caller-requested maximum length. The tool SHALL accept an optional `forceRefresh` boolean (default `false`) that triggers agent-directed revalidation of the stored document as specified by the Agent-directed refresh requirement. Markdown conversion MUST preserve headings, lists, links, tables, and fenced code blocks, and MUST drop non-content elements. The server MUST bound every upstream fetch with a configurable wall-clock timeout and a configurable maximum response size enforced against the streamed body.
 
 Resource handling SHALL be chosen by media type, taken from the response `Content-Type` or, when absent or `application/octet-stream`, inferred from the URL path extension:
 
@@ -109,7 +109,7 @@ The search tool SHALL try configured backends in the order Tavily, Brave, SearXN
 - **THEN** each result carries title, URL, and plain-text snippet, with web results ordered before news results
 
 ### Requirement: Shared result cache
-The server SHALL cache search and fetch results keyed only by tool and normalized request arguments (never by client identity or headers), with a configurable TTL (default 7 days). When a fresh upstream call fails and an expired cache entry exists, the server SHALL serve the expired entry clearly labeled as stale. The cache MUST persist on disk across restarts, and entries MUST be retained indefinitely (no eviction); TTL governs freshness only, never deletion.
+The server SHALL cache search and fetch results keyed only by tool and normalized request arguments (never by client identity or headers), with a configurable TTL (default 7 days). When a fresh upstream call fails and an expired cache entry exists, the server SHALL serve the expired entry clearly labeled as stale. The cache MUST persist on disk across restarts, and entries MUST be retained with no automatic eviction; TTL governs freshness only, never deletion. Entries SHALL be removed only by explicit, operator-initiated use of the administered purge tool.
 
 For readable-family documents (HTML/plain-text/XML/JSON types), the server SHALL additionally store the unmodified response body (raw) together with its final URL and media type, under the same retention rules as derived entries. Raw bodies SHALL only exist for documents that passed the fetch size limit (no separate storage limit applies), and MUST NOT be stored for PDFs or any other resource type. When a request matches a stored raw document but has no derived entry for its arguments (for example a previously unrequested maximum length), the server SHALL serve the result by converting the stored raw body without making an upstream request, store it as a new derived entry, and serve it without a stale label (the conversion is deterministic and does not depend on upstream state). When an upstream fetch fails and a derived entry for the requested arguments exists, the server SHALL serve that entry as stale, as before; when it does not exist but a raw document does, the server SHALL serve content derived from the raw body rather than an error.
 
@@ -161,3 +161,37 @@ The server SHALL serve MCP over streamable HTTP and SHALL accept connections fro
 #### Scenario: Any LAN client connects
 - **WHEN** a previously unseen client on the network connects and calls `web_search`
 - **THEN** the call succeeds using server default keys with usage attributed to the client's self-declared identifier
+
+### Requirement: Administered cache purge
+The server package SHALL provide an operator-run command-line tool, invoked manually, to report cache contents and delete cache entries by tier. Automatic or scheduled eviction MUST NOT exist. Purging raw document bodies MUST NOT affect the serving of already-stored derived content for those URLs. Purging derived content MUST leave later requests able to regenerate it (re-derived from stored raw without an upstream request where raw exists; otherwise re-fetched subject to normal bounds), possibly labeled as a miss. All destructive options MUST support a dry-run mode that reports what would be deleted and changes nothing.
+
+#### Scenario: Dry run changes nothing
+- **WHEN** the operator runs a purge command with the dry-run flag
+- **THEN** the tool prints the rows and bytes that match, and a subsequent run without dry-run reports the same set as still present
+
+#### Scenario: Purged raw keeps serving derived
+- **WHEN** the operator purges raw bodies older than N days and a client requests one of those URLs at a previously requested maximum length
+- **THEN** the server still serves the cached derived content with no upstream request
+
+#### Scenario: Purged derived regenerates from raw
+- **WHEN** the operator purges derived rows and a client re-requests one of those URLs at the same arguments
+- **THEN** the server serves the content again without an upstream request, having re-derived it from the stored raw body
+
+### Requirement: Agent-directed refresh
+The server SHALL store, per cached document, the HTTP validators (`ETag`, `Last-Modified`) and `Cache-Control` from its fetch response; a stricter `Cache-Control: max-age` than the configured TTL SHALL shorten that document's freshness window, and validators SHALL never extend freshness. When `web_fetch` is called with `forceRefresh` and a stored document exists, the server SHALL revalidate with a conditional request instead of serving the stored copy; a `304 Not Modified` SHALL refresh stored timestamps and serve the stored content as fresh without a new body transfer, and a `200 OK` SHALL replace the stored raw document and re-derive all existing derived entries for that URL from the new body. If revalidation fails at the transport level, the server SHALL serve the stored document labeled stale. Requests without `forceRefresh` SHALL NOT perform revalidation; normal TTL-driven behavior is unchanged. For stored entries without validators (PDFs, raw-less legacy entries), `forceRefresh` SHALL perform an unconditional refetch of the requested arguments.
+
+#### Scenario: Forced refresh gets a 304
+- **WHEN** a client calls `web_fetch` with `forceRefresh: true` on a URL whose stored document is still current upstream
+- **THEN** the server makes a conditional request, receives `304`, and serves the stored content marked fresh with no response body transferred
+
+#### Scenario: Forced refresh observes an update
+- **WHEN** a client calls `web_fetch` with `forceRefresh: true` and the upstream returns new content
+- **THEN** the stored raw document is replaced and every derived entry for that URL serves content from the new body on subsequent requests
+
+#### Scenario: Forced refresh during an outage serves stale
+- **WHEN** `forceRefresh` is requested but the upstream is unreachable
+- **THEN** the server serves the stored document labeled stale rather than returning an error
+
+#### Scenario: Normal requests never revalidate
+- **WHEN** a client calls `web_fetch` without `forceRefresh` on a fresh cached document
+- **THEN** the server answers from cache with no upstream request regardless of validators
